@@ -24,6 +24,34 @@ const isBeerOrBrandy = (val) => {
   return str.includes("beer") || str.includes("brandy");
 };
 
+const formatLocalYMD = (dateObj) => {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
+  const d = String(dateObj.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
+
+const getDay1To30Range = (referenceDate = new Date()) => {
+  const year = referenceDate.getFullYear();
+  const month = referenceDate.getMonth();
+  const lastDayOfMonth = new Date(year, month + 1, 0).getDate();
+  const startDay = Math.min(1, lastDayOfMonth);
+  const endDay = Math.min(30, lastDayOfMonth);
+  return {
+    from: formatLocalYMD(new Date(year, month, startDay)),
+    to: formatLocalYMD(new Date(year, month, endDay)),
+  };
+};
+
+const getRecordDateStr = (rec, fields) => {
+  for (const key of fields) {
+    if (rec && rec[key]) {
+      return String(rec[key]).slice(0, 10);
+    }
+  }
+  return "";
+};
+
 // Helper to breakdown quantities for Purchase / Entries
 const getEntryQty = (item) => {
   const beer = Number(item.beer_qty || 0);
@@ -48,7 +76,6 @@ const getEntryQty = (item) => {
   return { beer: b, brandy: br, total: b + br };
 };
 
-// Helper to breakdown quantities for Invoices / Sales
 // Helper to breakdown quantities for Invoices / Sales (excluding waste items from box sales)
 const getInvoiceQty = (inv) => {
   let beer = 0;
@@ -88,13 +115,11 @@ const getInvoiceQty = (inv) => {
 
   return { beer, brandy, waste: wasteQty, total: beer + brandy };
 };
+
 export default function Reports() {
-  const [fromDate, setFromDate] = useState(() => {
-    const date = new Date();
-    date.setDate(1); // Default to start of current month
-    return date.toISOString().slice(0, 10);
-  });
-  const [toDate, setToDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const initialRange = useMemo(() => getDay1To30Range(new Date()), []);
+  const [fromDate, setFromDate] = useState(initialRange.from);
+  const [toDate, setToDate] = useState(initialRange.to);
   
   const [reportData, setReportData] = useState(null);
   const [allInvoices, setAllInvoices] = useState([]);
@@ -106,6 +131,14 @@ export default function Reports() {
   const [modalOpen, setModalOpen] = useState(false);
   const [modalType, setModalType] = useState("");
   const [modalTitle, setModalTitle] = useState("");
+
+  const apply1To30ForMonth = () => {
+    const base = fromDate ? new Date(`${fromDate}T00:00:00`) : new Date();
+    const range = getDay1To30Range(Number.isNaN(base.getTime()) ? new Date() : base);
+    setFromDate(range.from);
+    setToDate(range.to);
+    setCurrentPage(1);
+  };
 
   useEffect(() => {
     api
@@ -129,24 +162,34 @@ export default function Reports() {
       .catch(() => setAllEntries([]));
   }, [fromDate, toDate]);
 
-  // Filtered Entries based on From Date and To Date
+  // Filtered & Date-Sorted Entries (Ascending: 01 -> 30)
   const filteredEntries = useMemo(() => {
-    return allEntries.filter((item) => {
-      const itemDate = item.entry_date || item.date || item.created_at;
-      if (!itemDate) return true;
-      const dateStr = String(itemDate).slice(0, 10);
-      return dateStr >= fromDate && dateStr <= toDate;
-    });
+    return allEntries
+      .filter((item) => {
+        const dateStr = getRecordDateStr(item, ["entry_date", "date", "created_at"]);
+        if (!dateStr) return true;
+        return dateStr >= fromDate && dateStr <= toDate;
+      })
+      .sort((a, b) => {
+        const da = getRecordDateStr(a, ["entry_date", "date", "created_at"]);
+        const db = getRecordDateStr(b, ["entry_date", "date", "created_at"]);
+        return da.localeCompare(db);
+      });
   }, [allEntries, fromDate, toDate]);
 
-  // Filtered Invoices based on From Date and To Date
+  // Filtered & Date-Sorted Invoices (Ascending: 01 -> 30)
   const filteredInvoices = useMemo(() => {
-    return allInvoices.filter((inv) => {
-      const invDate = inv.invoice_date || inv.date || inv.created_at;
-      if (!invDate) return true;
-      const dateStr = String(invDate).slice(0, 10);
-      return dateStr >= fromDate && dateStr <= toDate;
-    });
+    return allInvoices
+      .filter((inv) => {
+        const dateStr = getRecordDateStr(inv, ["invoice_date", "date", "created_at"]);
+        if (!dateStr) return true;
+        return dateStr >= fromDate && dateStr <= toDate;
+      })
+      .sort((a, b) => {
+        const da = getRecordDateStr(a, ["invoice_date", "date", "created_at"]);
+        const db = getRecordDateStr(b, ["invoice_date", "date", "created_at"]);
+        return da.localeCompare(db);
+      });
   }, [allInvoices, fromDate, toDate]);
 
   // Computed Totals for Purchase Boxes (Beer & Brandy Breakdown)
@@ -162,10 +205,6 @@ export default function Reports() {
       { beer: 0, brandy: 0, total: 0 }
     );
   }, [filteredEntries]);
-
-  // Computed Totals for Beer & Brandy Sales Invoices (Breakdown)
-// Computed Totals for Beer & Brandy Sales Invoices (Breakdown)
-  
 
   const soldStats = useMemo(() => {
     return {
@@ -186,13 +225,10 @@ export default function Reports() {
       brandy: netBrandy,
     };
   }, [purchaseStats, soldStats]);
-  // Frontend calculated Purchase GST to sync card with statement
- // Frontend calculated Purchase GST to sync card with statement
-// பாப்பப் டேபிளுடன் சரியாக ஒத்துப் போகும் ஜிஎஸ்டி கணக்கீடு
+
   const calculatedPurchaseGst = useMemo(() => {
     return filteredEntries.reduce((sum, item) => {
       const total = Number(item.total_amount || 0);
-      // பாப்பப் டேபிள் மற்றும் API பயன்படுத்தும் அதே 5% ஜிஎஸ்டி ஃபார்முலா
       const taxable = Number(item.taxable_amount || (total ? total / 1.05 : 0));
       const gst = Math.max(0, total - taxable);
       return sum + gst;
@@ -246,9 +282,9 @@ export default function Reports() {
           <head>
             <title>${modalTitle}</title>
             <style>
-              body { font-family: sans-serif; padding: 20px; color: #1e293b; }
-              table { width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 11px; }
-              th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; }
+              body { font-family: sans-serif; padding: 20px; color: #1e293b; font-size: 14px; }
+              table { width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px; }
+              th, td { border: 1px solid #cbd5e1; padding: 8px; text-align: left; font-size: 14px; }
               th { background-color: #f1f5f9; font-weight: bold; }
               .text-right { text-align: right; }
               .font-bold { font-weight: bold; }
@@ -309,6 +345,14 @@ export default function Reports() {
               className="text-xs outline-none text-slate-700 font-medium bg-transparent"
             />
           </div>
+
+          <button
+            type="button"
+            onClick={apply1To30ForMonth}
+            className="px-3 py-1.5 rounded-xl bg-cyan-50 text-cyan-700 border border-cyan-200 text-xs font-semibold hover:bg-cyan-100 transition cursor-pointer"
+          >
+            1–30 Range
+          </button>
         </div>
       </div>
 
@@ -369,11 +413,6 @@ export default function Reports() {
             <p className={`text-2xl font-bold mt-2 ${balanceStats.total < 0 ? "text-rose-700" : "text-emerald-900"}`}>
               {Math.round(balanceStats.total).toLocaleString("en-IN")} <span className="text-sm font-normal">Boxes</span>
             </p>
-            {/* <div className="flex items-center gap-2 mt-1.5 text-xs font-semibold text-emerald-800">
-              <span className={balanceStats.beer < 0 ? "text-rose-700" : ""}>Beer: {Math.round(balanceStats.beer).toLocaleString("en-IN")}</span>
-              <span>•</span>
-              <span className={balanceStats.brandy < 0 ? "text-rose-700" : ""}>Brandy: {Math.round(balanceStats.brandy).toLocaleString("en-IN")}</span>
-            </div> */}
           </div>
           <div className="p-3 bg-emerald-100 text-emerald-600 rounded-xl group-hover:scale-105 transition">
             <CheckCircle2 className="h-6 w-6" />
@@ -451,87 +490,6 @@ export default function Reports() {
           </div>
         </div>
       </div>
-
-      {/* Entry Records Table */}
-      {/* <div className="bg-white border border-slate-200 rounded-2xl shadow-sm overflow-hidden">
-        <div className="p-4 border-b border-slate-100 flex items-center justify-between">
-          <h3 className="font-bold text-slate-800 text-sm">
-            Beer & Brandy Box Entries
-          </h3>
-          <span className="text-xs text-slate-400 font-medium">Total Entries: {records.length}</span>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="bg-slate-50 text-slate-400 font-semibold uppercase tracking-wider border-b border-slate-100">
-                <th className="p-3.5">Date</th>
-                <th className="p-3.5">Shop No</th>
-                <th className="p-3.5">Shop Name</th>
-                <th className="p-3.5">Box Breakdown</th>
-                <th className="p-3.5 text-right">Beer Qty</th>
-                <th className="p-3.5 text-right">Brandy Qty</th>
-                <th className="p-3.5 text-right">Total Boxes</th>
-                <th className="p-3.5">Status</th>
-                <th className="p-3.5 text-right">Total Amount</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 text-slate-700">
-              {paginatedRecords.length > 0 ? (
-                paginatedRecords.map((item) => {
-                  const q = getEntryQty(item);
-                  return (
-                    <tr key={item.id} className="hover:bg-slate-50 transition">
-                      <td className="p-3.5">{item.entry_date || item.date ? new Date(item.entry_date || item.date).toLocaleDateString() : "—"}</td>
-                      <td className="p-3.5 font-mono text-cyan-700 font-bold">{item.shop_no || "—"}</td>
-                      <td className="p-3.5 font-medium text-slate-900">{item.shop_name || "—"}</td>
-                      <td className="p-3.5 font-semibold text-slate-600">{item.box_type || "Box"}</td>
-                      <td className="p-3.5 text-right font-bold text-amber-600">{Math.round(q.beer)}</td>
-                      <td className="p-3.5 text-right font-bold text-purple-600">{Math.round(q.brandy)}</td>
-                      <td className="p-3.5 text-right font-bold text-indigo-600">{q.total}</td>
-                      <td className="p-3.5">
-                        <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">
-                          {item.status || "Unsold"}
-                        </span>
-                      </td>
-                      <td className="p-3.5 text-right font-semibold">{inr(item.total_amount)}</td>
-                    </tr>
-                  );
-                })
-              ) : (
-                <tr>
-                  <td colSpan="9" className="p-6 text-center text-slate-400">
-                    No records found for the selected date range ({fromDate} to {toDate}).
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {totalPages > 1 && (
-          <div className="p-4 border-t border-slate-100 flex items-center justify-between">
-            <span className="text-xs text-slate-500">
-              Page {currentPage} of {totalPages}
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => setCurrentPage((p) => Math.max(p - 1, 1))}
-                disabled={currentPage === 1}
-                className="p-2 border border-slate-200 rounded-lg disabled:opacity-40 hover:bg-slate-50 text-slate-600 transition"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <button
-                onClick={() => setCurrentPage((p) => Math.min(p + 1, totalPages))}
-                disabled={currentPage === totalPages}
-                className="p-2 border border-slate-200 rounded-lg disabled:opacity-40 hover:bg-slate-50 text-slate-600 transition"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        )}
-      </div> */}
 
       {/* DETAIL MODAL WITH PRINT SUPPORT */}
       {modalOpen && (
@@ -616,7 +574,6 @@ export default function Reports() {
               )}
 
               {/* MODAL TYPE: SOLD BOX */}
-             {/* MODAL TYPE: SOLD BOX */}
               {modalType === "sold_box" && (
                 <div>
                   <table className="w-full text-left text-xs border border-slate-300 border-collapse">
@@ -677,8 +634,6 @@ export default function Reports() {
               )}
 
               {/* MODAL TYPE: BALANCE STOCK */}
-           {/* MODAL TYPE: BALANCE STOCK */}
-            {/* MODAL TYPE: BALANCE STOCK */}
               {modalType === "balance_stock" && (
                 <div>
                   <table className="w-full text-left text-xs border border-slate-300 border-collapse">
@@ -699,7 +654,6 @@ export default function Reports() {
                       {filteredEntries.map((r, i) => {
                         const q = getEntryQty(r);
                         
-                        // இந்த பர்சேஸ் என்ட்ரிக்கு எதிராக விற்பனை இன்வாய்ஸ் உள்ளதா எனத் தேடுதல்
                         const matchedInv = allInvoices.find(inv => {
                           const invDate = String(inv.invoice_date || inv.date || "").slice(0, 10);
                           const entryDate = String(r.entry_date || r.date || "").slice(0, 10);
@@ -754,7 +708,7 @@ export default function Reports() {
                 </div>
               )}
 
-             {/* MODAL TYPE: GST & INVOICE TOTALS */}
+              {/* MODAL TYPE: GST & INVOICE TOTALS */}
               {(modalType === "purchase_invoice_total" || modalType === "purchase_gst" || modalType === "sale_invoice_total" || modalType === "sales_gst") && (
                 <div>
                   <table className="w-full text-left text-xs border border-slate-300 border-collapse">
@@ -774,7 +728,6 @@ export default function Reports() {
                         const dateStr = item.invoice_date || item.entry_date || item.date || item.created_at;
                         const partyName = item.party_name || item.customer_name || item.shop_name || "—";
                         const total = Number(item.total_amount || 0);
-                        // கார்டில் பயன்படுத்திய அதே 1.05 ஃபார்முலா இங்கே பயன்படுத்தப்படுகிறது
                         const taxable = Number(item.taxable_amount || (total ? total / 1.05 : 0));
                         const gst = Math.max(0, total - taxable);
                         return (
