@@ -21,7 +21,7 @@ const safeExtractArray = (data) => {
 export default function PaymentManagement({ onRefresh }) {
   const location = useLocation();
 
-  const [activeTab, setActiveTab] = useState('purchase'); // 'purchase', 'sales', 'penalty', 'history'
+  const [activeTab, setActiveTab] = useState('purchase'); // 'purchase', 'sales', 'penalty', 'history', 'bulk_history'
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedShop, setSelectedShop] = useState('All');
   const [startDate, setStartDate] = useState('');
@@ -31,6 +31,7 @@ export default function PaymentManagement({ onRefresh }) {
   const [purchaseData, setPurchaseData] = useState([]);
   const [salesData, setSalesData] = useState([]);
   const [paymentsData, setPaymentsData] = useState([]);
+  const [bulkHistoryData, setBulkHistoryData] = useState([]);
   const [openingBalance, setOpeningBalance] = useState(0);
   const [loading, setLoading] = useState(false);
 
@@ -53,17 +54,19 @@ export default function PaymentManagement({ onRefresh }) {
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
-      const [entriesRes, invoicesRes, paymentsRes, obRes] = await Promise.allSettled([
+      const [entriesRes, invoicesRes, paymentsRes, obRes, bulkHistRes] = await Promise.allSettled([
         api.get('/entries'),
         api.get('/invoices'),
         api.get('/payments'),
-        api.get('/settings/opening-balance-breakdown')
+        api.get('/settings/opening-balance-breakdown'),
+        api.get('/bulk-payments')
       ]);
 
       if (entriesRes.status === 'fulfilled') setPurchaseData(safeExtractArray(entriesRes.value.data));
       if (invoicesRes.status === 'fulfilled') setSalesData(safeExtractArray(invoicesRes.value.data));
       if (paymentsRes.status === 'fulfilled') setPaymentsData(safeExtractArray(paymentsRes.value.data));
-      
+      if (bulkHistRes.status === 'fulfilled') setBulkHistoryData(safeExtractArray(bulkHistRes.value.data));
+
       if (obRes.status === 'fulfilled' && obRes.value.data) {
         const initialOb = Number(obRes.value.data.initial_opening_balance ?? obRes.value.data.opening_balance ?? 0);
         setOpeningBalance(isNaN(initialOb) ? 0 : initialOb);
@@ -137,7 +140,7 @@ export default function PaymentManagement({ onRefresh }) {
       const wasteKg = Number(inv.waste_kg || 0);
       const brandyQty = Number(inv.brandy_qty || 0);
       const beerQty = Number(inv.beer_qty || 0);
-      
+
       const totalAmount = Number(inv.total_amount || inv.grand_total || inv.amount || 0);
       const paidFromPayments = paymentsByEntry[inv.id] || 0;
       const paidAmount = Number(inv.amount_paid || paidFromPayments);
@@ -258,6 +261,30 @@ export default function PaymentManagement({ onRefresh }) {
   }, [purchaseMetrics.list, salesMetrics.list]);
 
   const filteredInvoices = useMemo(() => {
+    if (activeTab === 'bulk_history') {
+      return bulkHistoryData.filter((b) => {
+        const query = searchQuery.trim().toLowerCase();
+        const invNosText = Array.isArray(b.invoice_nos) ? b.invoice_nos.join(', ') : '';
+        const closedNosText = Array.isArray(b.closed_invoice_nos) ? b.closed_invoice_nos.join(', ') : '';
+        const matchesSearch =
+          !query ||
+          invNosText.toLowerCase().includes(query) ||
+          closedNosText.toLowerCase().includes(query) ||
+          String(b.notes || '').toLowerCase().includes(query) ||
+          String(b.mode || '').toLowerCase().includes(query);
+
+        let matchesDate = true;
+        const rawDate = b.payment_date;
+        if (startDate && rawDate) {
+          if (new Date(rawDate).setHours(0, 0, 0, 0) < new Date(startDate).setHours(0, 0, 0, 0)) matchesDate = false;
+        }
+        if (endDate && rawDate) {
+          if (new Date(rawDate).setHours(0, 0, 0, 0) > new Date(endDate).setHours(23, 59, 59, 999)) matchesDate = false;
+        }
+        return matchesSearch && matchesDate;
+      });
+    }
+
     if (activeTab === 'history' || activeTab === 'penalty') {
       const targetList = activeTab === 'penalty' ? penaltyList : paymentHistoryList;
       return targetList.filter((p) => {
@@ -270,13 +297,13 @@ export default function PaymentManagement({ onRefresh }) {
 
         let matchesDate = true;
         if (startDate && p.raw_date && p.raw_date !== 'N/A') {
-          const itemDate = new Date(p.raw_date).setHours(0,0,0,0);
-          const start = new Date(startDate).setHours(0,0,0,0);
+          const itemDate = new Date(p.raw_date).setHours(0, 0, 0, 0);
+          const start = new Date(startDate).setHours(0, 0, 0, 0);
           if (itemDate < start) matchesDate = false;
         }
         if (endDate && p.raw_date && p.raw_date !== 'N/A') {
-          const itemDate = new Date(p.raw_date).setHours(0,0,0,0);
-          const end = new Date(endDate).setHours(23,59,59,999);
+          const itemDate = new Date(p.raw_date).setHours(0, 0, 0, 0);
+          const end = new Date(endDate).setHours(23, 59, 59, 999);
           if (itemDate > end) matchesDate = false;
         }
 
@@ -298,19 +325,19 @@ export default function PaymentManagement({ onRefresh }) {
 
       let matchesDate = true;
       if (startDate && inv.raw_date && inv.raw_date !== 'N/A') {
-        const itemDate = new Date(inv.raw_date).setHours(0,0,0,0);
-        const start = new Date(startDate).setHours(0,0,0,0);
+        const itemDate = new Date(inv.raw_date).setHours(0, 0, 0, 0);
+        const start = new Date(startDate).setHours(0, 0, 0, 0);
         if (itemDate < start) matchesDate = false;
       }
       if (endDate && inv.raw_date && inv.raw_date !== 'N/A') {
-        const itemDate = new Date(inv.raw_date).setHours(0,0,0,0);
-        const end = new Date(endDate).setHours(23,59,59,999);
+        const itemDate = new Date(inv.raw_date).setHours(0, 0, 0, 0);
+        const end = new Date(endDate).setHours(23, 59, 59, 999);
         if (itemDate > end) matchesDate = false;
       }
 
       return matchesSearch && matchesShop && matchesDate;
     });
-  }, [activeTab, purchaseMetrics.list, salesMetrics.list, paymentHistoryList, penaltyList, searchQuery, selectedShop, startDate, endDate]);
+  }, [activeTab, bulkHistoryData, purchaseMetrics.list, salesMetrics.list, paymentHistoryList, penaltyList, searchQuery, selectedShop, startDate, endDate]);
 
   const totalPages = Math.ceil(filteredInvoices.length / PAGE_SIZE) || 1;
   const paginatedInvoices = useMemo(() => {
@@ -322,7 +349,7 @@ export default function PaymentManagement({ onRefresh }) {
     let remaining = parseFloat(bulkAmount) || 0;
     const currentList = activeTab === 'purchase' ? purchaseMetrics.list : salesMetrics.list;
     const hasAnySelected = Object.values(selectedBulkIds).some(Boolean);
-    
+
     return currentList.map((inv) => {
       const pending = inv.pendingAmount;
       const isSelected = hasAnySelected ? !!selectedBulkIds[inv.uniqueKey] : true;
@@ -344,43 +371,35 @@ export default function PaymentManagement({ onRefresh }) {
 
   const handleBulkPaymentSubmit = async (e) => {
     e.preventDefault();
-    let remaining = parseFloat(bulkAmount) || 0;
+    const remaining = parseFloat(bulkAmount) || 0;
     const penalty = parseFloat(penaltyAmount) || 0;
     if (remaining <= 0 && penalty <= 0) return;
 
     setSubmittingPayment(true);
     try {
-      for (const item of bulkDistributionPreview) {
-        if (item.appliedAmount > 0) {
-          const payAmt = item.appliedAmount;
-          const payload = {
-            shop_id: item.shop_id || null,
-            invoice_id: item.type === 'invoice' ? item.id : null,
-            entry_id: item.type === 'entry' ? item.id : null,
-            invoice_type: activeTab === 'purchase' ? 'PURCHASE_ENTRY' : 'SALE_INVOICE',
-            amount: payAmt,
-            mode: paymentMode,
-            payment_date: paymentDate,
-            notes: paymentNotes || 'Bulk payment added to opening balance'
-          };
+      const appliedItems = bulkDistributionPreview
+        .filter((item) => item.appliedAmount > 0)
+        .map((item) => ({
+          shop_id: item.shop_id || null,
+          invoice_id: item.type === 'invoice' ? item.id : null,
+          entry_id: item.type === 'entry' ? item.id : null,
+          invoice_no: item.invoice_no,
+          shop_name: item.shop_name,
+          invoice_type: activeTab === 'purchase' ? 'PURCHASE_ENTRY' : 'SALE_INVOICE',
+          applied_amount: item.appliedAmount,
+          new_pending: item.newPending,
+          closed: item.newPending <= 0
+        }));
 
-          await api.post('/payments', payload);
-        }
-      }
-
-      if (penalty > 0) {
-        const penaltyPayload = {
-          shop_id: null,
-          invoice_id: null,
-          entry_id: null,
-          invoice_type: 'PENALTY',
-          amount: penalty,
-          mode: 'Penalty',
-          payment_date: paymentDate,
-          notes: paymentNotes ? `Penalty: ${paymentNotes}` : 'Penalty Deducted'
-        };
-        await api.post('/payments', penaltyPayload);
-      }
+      await api.post('/bulk-payments', {
+        bulk_amount: remaining,
+        penalty_amount: penalty,
+        mode: paymentMode,
+        payment_date: paymentDate,
+        notes: paymentNotes || 'Bulk payment settlement',
+        tab_type: activeTab,
+        items: appliedItems
+      });
 
       setIsBulkPaymentOpen(false);
       setBulkAmount('');
@@ -444,13 +463,13 @@ export default function PaymentManagement({ onRefresh }) {
     const rowsHtml = rowsList.map((inv, idx) => `
       <tr>
         <td style="border: 1px solid black; padding: 6px; text-align: center;">${idx + 1}</td>
-        <td style="border: 1px solid black; padding: 6px; font-weight: bold;">${inv.invoice_no || `#${inv.id}`}</td>
+        <td style="border: 1px solid black; padding: 6px; font-weight: bold;">${inv.invoice_no || (Array.isArray(inv.invoice_nos) ? inv.invoice_nos.join(', ') : `#${inv.id}`)}</td>
         <td style="border: 1px solid black; padding: 6px;">${inv.shop_name || inv.notes || '—'}</td>
-        <td style="border: 1px solid black; padding: 6px; text-align: center;">${inv.display_date || inv.raw_date || '—'}</td>
-        <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: bold;">₹${safeFormat(inv.totalAmount || inv.amount)}</td>
-        <td style="border: 1px solid black; padding: 6px; text-align: right; color: #047857; font-weight: bold;">₹${safeFormat(inv.paidAmount || 0)}</td>
+        <td style="border: 1px solid black; padding: 6px; text-align: center;">${inv.display_date || (inv.payment_date ? new Date(inv.payment_date).toLocaleDateString() : '—')}</td>
+        <td style="border: 1px solid black; padding: 6px; text-align: right; font-weight: bold;">₹${safeFormat(inv.totalAmount || inv.bulk_amount || inv.amount)}</td>
+        <td style="border: 1px solid black; padding: 6px; text-align: right; color: #047857; font-weight: bold;">₹${safeFormat(inv.paidAmount || inv.bulk_amount || 0)}</td>
         <td style="border: 1px solid black; padding: 6px; text-align: right; color: #b91c1c; font-weight: bold;">₹${safeFormat(inv.pendingAmount || 0)}</td>
-        <td style="border: 1px solid black; padding: 6px; text-align: center;">${inv.invoice_type === 'PENALTY' || inv.mode === 'Penalty' ? 'Penalty Deduction' : (inv.pendingAmount <= 0 ? 'Paid' : 'Pending')}</td>
+        <td style="border: 1px solid black; padding: 6px; text-align: center;">${inv.invoice_type === 'PENALTY' || inv.mode === 'Penalty' ? 'Penalty Deduction' : (inv.closed_count !== undefined ? `${inv.closed_count}/${inv.paid_count} Closed` : ((inv.pendingAmount ?? 0) <= 0 ? 'Paid' : 'Pending'))}</td>
       </tr>
     `).join("");
 
@@ -473,7 +492,7 @@ export default function PaymentManagement({ onRefresh }) {
           <h1>Auro Products Billing Suite</h1>
           <p>Penalty & Opening Balance Deduction Report (${activeTab.toUpperCase()})</p>
           <p style="font-weight: bold; color: #1e40af;">Generated on: ${new Date().toLocaleString()}</p>
-          
+
           <div class="summary" style="margin-bottom: 15px;">
             <div class="summary-row"><span>Initial Opening Balance:</span><strong>₹${safeFormat(openingBalance)}</strong></div>
             <div class="summary-row" style="color: #4b5563; border-top: 1px solid #e5e7eb;"><span>Total Purchase Deduction:</span><strong>₹${safeFormat(purchaseMetrics?.totalPurchaseWithGst)}</strong></div>
@@ -575,10 +594,6 @@ export default function PaymentManagement({ onRefresh }) {
         {activeTab === 'purchase' ? (
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 sm:gap-4 mb-6">
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-semibold text-slate-500 uppercase">Initial Opening Balance</p>
-              <h2 className="text-xl sm:text-2xl font-bold text-slate-800 mt-1">₹{safeFormat(openingBalance)}</h2>
-            </div>
-            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Total Purchase Invoice (With GST)</p>
               <h2 className="text-xl sm:text-2xl font-bold text-indigo-600 mt-1">₹{safeFormat(purchaseMetrics?.totalPurchaseWithGst)}</h2>
             </div>
@@ -625,34 +640,42 @@ export default function PaymentManagement({ onRefresh }) {
               <h2 className="text-xl sm:text-2xl font-bold text-amber-600 mt-1">₹{safeFormat(remainingOpeningBalancePool)}</h2>
             </div>
           </div>
+        ) : activeTab === 'bulk_history' ? (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 mb-6">
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+              <p className="text-xs font-semibold text-slate-500 uppercase">Total Bulk Batches Paid</p>
+              <h2 className="text-xl sm:text-2xl font-bold text-slate-800 mt-1">{bulkHistoryData.length} Batches</h2>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+              <p className="text-xs font-semibold text-slate-500 uppercase">Total Invoices Paid in Bulk</p>
+              <h2 className="text-xl sm:text-2xl font-bold text-indigo-600 mt-1">
+                {bulkHistoryData.reduce((sum, b) => sum + Number(b.paid_count || 0), 0)} Invoices
+              </h2>
+            </div>
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+              <p className="text-xs font-semibold text-slate-500 uppercase">Total Invoices Closed</p>
+              <h2 className="text-xl sm:text-2xl font-bold text-emerald-600 mt-1">
+                {bulkHistoryData.reduce((sum, b) => sum + Number(b.closed_count || 0), 0)} Closed
+              </h2>
+            </div>
+          </div>
         ) : null}
 
         {/* FILTERS & TABS */}
         <div className="bg-white p-3 sm:p-4 rounded-xl border border-slate-200 shadow-sm mb-6">
           <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3 mb-4">
-            {/* <div className="relative flex-1">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search by Invoice No, Shop Name, Notes..."
-                value={searchQuery}
-                onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
-                className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-            </div> */}
-{/* 
-            {activeTab !== 'history' && activeTab !== 'penalty' && (
-              <select
-                value={selectedShop}
-                onChange={(e) => { setSelectedShop(e.target.value); setCurrentPage(1); }}
-                className="px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-200"
-              >
-                <option value="All">All Shops</option>
-                {uniqueShops.map((shop, i) => (
-                  <option key={i} value={shop}>{shop}</option>
-                ))}
-              </select>
-            )} */}
+            {activeTab === 'bulk_history' && (
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Search by Invoice No, Mode, Notes..."
+                  value={searchQuery}
+                  onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
+                  className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            )}
 
             <div className="flex items-center gap-2 overflow-x-auto pb-1 lg:pb-0">
               <span className="text-xs text-slate-500 font-medium whitespace-nowrap">From:</span>
@@ -705,6 +728,14 @@ export default function PaymentManagement({ onRefresh }) {
             >
               Payment History & Bulk Records ({paymentHistoryList.length})
             </button>
+            <button
+              onClick={() => { setActiveTab('bulk_history'); setCurrentPage(1); }}
+              className={`pb-3 px-4 text-xs sm:text-sm font-semibold transition border-b-2 shrink-0 ${
+                activeTab === 'bulk_history' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-700'
+              }`}
+            >
+              Bulk Payment History ({bulkHistoryData.length})
+            </button>
           </div>
         </div>
       </div>
@@ -712,7 +743,78 @@ export default function PaymentManagement({ onRefresh }) {
       {/* TABLE VIEW */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden no-print">
         <div className="overflow-x-auto">
-          {activeTab === 'history' || activeTab === 'penalty' ? (
+          {activeTab === 'bulk_history' ? (
+            <table className="w-full text-left border-collapse min-w-[950px]">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
+                  <th className="py-3 px-4">Paid Date</th>
+                  <th className="py-3 px-4">Bulk Amount</th>
+                  <th className="py-3 px-4 text-center">Invoices Paid</th>
+                  <th className="py-3 px-4 text-center">Invoices Closed</th>
+                  <th className="py-3 px-4">Invoice Nos Paid</th>
+                  <th className="py-3 px-4">Mode & Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-sm">
+                {paginatedInvoices.length > 0 ? (
+                  paginatedInvoices.map((b) => {
+                    const invList = Array.isArray(b.invoice_nos) ? b.invoice_nos : [];
+                    const closedList = Array.isArray(b.closed_invoice_nos) ? b.closed_invoice_nos : [];
+                    return (
+                      <tr key={b.id} className="hover:bg-slate-50 transition">
+                        <td className="py-3 px-4 text-slate-700 font-medium whitespace-nowrap">
+                          {b.payment_date ? new Date(b.payment_date).toLocaleDateString() : '—'}
+                        </td>
+                        <td className="py-3 px-4 font-bold text-emerald-600 whitespace-nowrap">
+                          ₹{safeFormat(b.bulk_amount)}
+                        </td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap">
+                          <span className="px-2.5 py-1 bg-indigo-100 text-indigo-700 font-bold rounded-full text-xs">
+                            {b.paid_count ?? invList.length} Paid
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap">
+                          <span className="px-2.5 py-1 bg-emerald-100 text-emerald-700 font-bold rounded-full text-xs">
+                            {b.closed_count ?? closedList.length} Closed
+                          </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex flex-wrap gap-1 max-w-md">
+                            {invList.length > 0 ? invList.map((no, i) => {
+                              const isClosed = closedList.includes(no);
+                              return (
+                                <span
+                                  key={i}
+                                  title={isClosed ? 'Invoice Closed' : 'Partially Paid'}
+                                  className={`px-2 py-0.5 rounded font-mono text-xs font-semibold ${
+                                    isClosed
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                      : 'bg-slate-100 text-slate-700'
+                                  }`}
+                                >
+                                  {no}{isClosed ? ' ✓' : ''}
+                                </span>
+                              );
+                            }) : <span className="text-slate-400 text-xs">—</span>}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-600">
+                          <span className="font-semibold text-slate-800 mr-1.5">{b.mode}</span>
+                          {b.notes || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })
+                ) : (
+                  <tr>
+                    <td colSpan="6" className="py-8 text-center text-slate-400 font-medium">
+                      {loading ? 'Loading bulk payment history...' : 'No bulk payment history found yet.'}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          ) : activeTab === 'history' || activeTab === 'penalty' ? (
             <table className="w-full text-left border-collapse min-w-[800px]">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
@@ -1108,13 +1210,13 @@ export default function PaymentManagement({ onRefresh }) {
             ) : (
               filteredInvoices.map((inv, idx) => (
                 <tr key={idx}>
-                  <td className="p-2 font-bold">{inv.invoice_no || `#${inv.id}`}</td>
+                  <td className="p-2 font-bold">{inv.invoice_no || (Array.isArray(inv.invoice_nos) ? inv.invoice_nos.join(', ') : `#${inv.id}`)}</td>
                   <td className="p-2">{inv.shop_name || inv.notes || '—'}</td>
-                  <td className="p-2">{inv.display_date || inv.raw_date || '—'}</td>
-                  <td className="p-2 text-right font-bold">₹{safeFormat(inv.totalAmount || inv.amount)}</td>
-                  <td className="p-2 text-right text-emerald-700">₹{safeFormat(inv.paidAmount || 0)}</td>
+                  <td className="p-2">{inv.display_date || (inv.payment_date ? new Date(inv.payment_date).toLocaleDateString() : '—')}</td>
+                  <td className="p-2 text-right font-bold">₹{safeFormat(inv.totalAmount || inv.bulk_amount || inv.amount)}</td>
+                  <td className="p-2 text-right text-emerald-700">₹{safeFormat(inv.paidAmount || inv.bulk_amount || 0)}</td>
                   <td className="p-2 text-right text-rose-700 font-bold">₹{safeFormat(inv.pendingAmount || 0)}</td>
-                  <td className="p-2">{inv.invoice_type === 'PENALTY' || inv.mode === 'Penalty' ? 'Penalty Deduction' : (inv.pendingStatus <= 0 ? 'Paid' : 'Pending')}</td>
+                  <td className="p-2">{inv.invoice_type === 'PENALTY' || inv.mode === 'Penalty' ? 'Penalty Deduction' : (inv.closed_count !== undefined ? `${inv.closed_count}/${inv.paid_count} Closed` : ((inv.pendingAmount ?? 0) <= 0 ? 'Paid' : 'Pending'))}</td>
                 </tr>
               ))
             )}
