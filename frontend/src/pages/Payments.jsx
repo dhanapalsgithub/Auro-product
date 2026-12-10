@@ -18,6 +18,24 @@ const safeExtractArray = (data) => {
   return [];
 };
 
+const isWithinDateRange = (rawDate, startDate, endDate) => {
+  if (!startDate && !endDate) return true;
+  if (!rawDate || rawDate === 'N/A') return false;
+  const parsed = new Date(rawDate);
+  if (isNaN(parsed.getTime())) return false;
+  const itemTime = parsed.getTime();
+
+  if (startDate) {
+    const startTime = new Date(`${startDate}T00:00:00`).getTime();
+    if (itemTime < startTime) return false;
+  }
+  if (endDate) {
+    const endTime = new Date(`${endDate}T23:59:59.999`).getTime();
+    if (itemTime > endTime) return false;
+  }
+  return true;
+};
+
 export default function PaymentManagement({ onRefresh }) {
   const location = useLocation();
 
@@ -44,6 +62,14 @@ export default function PaymentManagement({ onRefresh }) {
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split('T')[0]);
   const [submittingPayment, setSubmittingPayment] = useState(false);
   const [selectedBulkIds, setSelectedBulkIds] = useState({});
+
+  // Edit Bulk Payment Modal State
+  const [editingBulk, setEditingBulk] = useState(null);
+  const [editBulkAmount, setEditBulkAmount] = useState('');
+  const [editBulkMode, setEditBulkMode] = useState('UPI');
+  const [editBulkDate, setEditBulkDate] = useState('');
+  const [editBulkNotes, setEditBulkNotes] = useState('');
+  const [updatingBulk, setUpdatingBulk] = useState(false);
 
   // Edit Payment Modal State
   const [editingPayment, setEditingPayment] = useState(null);
@@ -90,7 +116,9 @@ export default function PaymentManagement({ onRefresh }) {
   const paymentsByEntry = useMemo(() => {
     const map = {};
     safeExtractArray(paymentsData).forEach((p) => {
-      if (p && p.entry_id) map[p.entry_id] = (map[p.entry_id] || 0) + Number(p.amount || 0);
+      if (p && p.entry_id && p.mode !== 'Penalty' && p.invoice_type !== 'PENALTY') {
+        map[p.entry_id] = (map[p.entry_id] || 0) + Number(p.amount || 0);
+      }
     });
     return map;
   }, [paymentsData]);
@@ -98,34 +126,79 @@ export default function PaymentManagement({ onRefresh }) {
   const paymentsByInvoice = useMemo(() => {
     const map = {};
     safeExtractArray(paymentsData).forEach((p) => {
-      if (p && p.invoice_id) map[p.invoice_id] = (map[p.invoice_id] || 0) + Number(p.amount || 0);
+      if (p && p.invoice_id && p.mode !== 'Penalty' && p.invoice_type !== 'PENALTY') {
+        map[p.invoice_id] = (map[p.invoice_id] || 0) + Number(p.amount || 0);
+      }
     });
     return map;
   }, [paymentsData]);
 
   const paymentHistoryList = useMemo(() => {
     return safeExtractArray(paymentsData).map((p) => {
+      const isPenalty = p.mode === 'Penalty' || p.invoice_type === 'PENALTY';
       const rawDate = p.payment_date || p.created_at || 'N/A';
-      const invNo = p.invoice_no || (p.invoice_id ? `#INV-${p.invoice_id}` : (p.entry_id ? `#ENTRY-${p.entry_id}` : (p.invoice_type === 'PENALTY' ? '#PENALTY' : '—')));
+      const invNo = isPenalty
+        ? 'Penalty'
+        : (p.invoice_no || (p.invoice_id ? `#INV-${p.invoice_id}` : (p.entry_id ? `#ENTRY-${p.entry_id}` : '—')));
       return {
         ...p,
         display_date: rawDate !== 'N/A' ? new Date(rawDate).toLocaleDateString() : 'N/A',
         amount: Number(p.amount || 0),
         mode: p.mode || 'UPI',
-        notes: p.notes || '—',
+        notes: p.notes || (isPenalty ? 'Penalty' : '—'),
         invoice_no: invNo,
         raw_date: rawDate
       };
     });
   }, [paymentsData]);
 
+  const filteredPaymentHistory = useMemo(() => {
+    return paymentHistoryList.filter((p) => isWithinDateRange(p.raw_date, startDate, endDate));
+  }, [paymentHistoryList, startDate, endDate]);
+
   const penaltyList = useMemo(() => {
-    return paymentHistoryList.filter(p => p.mode === 'Penalty' || p.invoice_type === 'PENALTY');
-  }, [paymentHistoryList]);
+    return filteredPaymentHistory.filter(p => p.mode === 'Penalty' || p.invoice_type === 'PENALTY');
+  }, [filteredPaymentHistory]);
 
   const totalPenaltyAmount = useMemo(() => {
     return penaltyList.reduce((sum, p) => sum + p.amount, 0);
   }, [penaltyList]);
+
+  const purchaseBulkSummary = useMemo(() => {
+    const filteredBatches = bulkHistoryData.filter(
+      (b) => String(b.tab_type || '').toUpperCase() === 'PURCHASE' && isWithinDateRange(b.payment_date, startDate, endDate)
+    );
+    const totalBulkPaid = filteredBatches.reduce((sum, b) => sum + Number(b.bulk_amount || 0), 0);
+    const closedInvoicesSet = new Set();
+    filteredBatches.forEach((b) => {
+      if (Array.isArray(b.closed_invoice_nos)) {
+        b.closed_invoice_nos.forEach((no) => closedInvoicesSet.add(no));
+      }
+    });
+    return {
+      batchCount: filteredBatches.length,
+      totalBulkPaid,
+      closedInvoices: Array.from(closedInvoicesSet)
+    };
+  }, [bulkHistoryData, startDate, endDate]);
+
+  const salesBulkSummary = useMemo(() => {
+    const filteredBatches = bulkHistoryData.filter(
+      (b) => String(b.tab_type || '').toUpperCase() === 'SALES' && isWithinDateRange(b.payment_date, startDate, endDate)
+    );
+    const totalBulkPaid = filteredBatches.reduce((sum, b) => sum + Number(b.bulk_amount || 0), 0);
+    const closedInvoicesSet = new Set();
+    filteredBatches.forEach((b) => {
+      if (Array.isArray(b.closed_invoice_nos)) {
+        b.closed_invoice_nos.forEach((no) => closedInvoicesSet.add(no));
+      }
+    });
+    return {
+      batchCount: filteredBatches.length,
+      totalBulkPaid,
+      closedInvoices: Array.from(closedInvoicesSet)
+    };
+  }, [bulkHistoryData, startDate, endDate]);
 
   const purchaseMetrics = useMemo(() => {
     let totalPurchaseWithGst = 0;
@@ -172,7 +245,7 @@ export default function PaymentManagement({ onRefresh }) {
       return a.idNum - b.idNum;
     });
 
-    const list = rawList.map((inv) => {
+    const listWithRunning = rawList.map((inv) => {
       let openingDeductedValue = runningOpeningBalance;
       if (runningOpeningBalance > 0) {
         runningOpeningBalance = Math.max(0, runningOpeningBalance - inv.totalAmount);
@@ -180,16 +253,18 @@ export default function PaymentManagement({ onRefresh }) {
       } else {
         openingDeductedValue = 0;
       }
-      totalPurchaseWithGst += inv.totalAmount;
       return { ...inv, openingDeducted: openingDeductedValue };
     });
 
-    return { list, totalPurchaseWithGst };
-  }, [purchaseData, openingBalance, paymentsByEntry]);
+    const filteredList = listWithRunning.filter((inv) => isWithinDateRange(inv.raw_date, startDate, endDate));
+    totalPurchaseWithGst = filteredList.reduce((sum, inv) => sum + inv.totalAmount, 0);
 
-  const remainingOpeningBalancePool = useMemo(() => {
+    return { list: listWithRunning, filteredList, totalPurchaseWithGst };
+  }, [purchaseData, openingBalance, paymentsByEntry, startDate, endDate]);
+
+  const baseRemainingOpeningBalancePool = useMemo(() => {
     const totalPurchase = purchaseMetrics.totalPurchaseWithGst || 0;
-    return Math.max(0, Number(openingBalance || 0) - totalPurchase - totalPenaltyAmount);
+    return Number(openingBalance || 0) - totalPurchase - totalPenaltyAmount;
   }, [openingBalance, purchaseMetrics.totalPurchaseWithGst, totalPenaltyAmount]);
 
   const salesMetrics = useMemo(() => {
@@ -209,9 +284,6 @@ export default function PaymentManagement({ onRefresh }) {
       const paidFromPayments = paymentsByInvoice[inv.id] || 0;
       const paidAmount = Math.max(Number(inv.amount_paid || 0), paidFromPayments);
       const pendingAmount = Math.max(0, totalAmount - paidAmount);
-
-      totalSaleAmount += totalAmount;
-      totalPaidAmount += paidAmount;
 
       return {
         ...inv,
@@ -237,7 +309,7 @@ export default function PaymentManagement({ onRefresh }) {
       return a.idNum - b.idNum;
     });
 
-    const list = rawList.map((inv) => {
+    const listWithRunning = rawList.map((inv) => {
       let openingDeductedValue = runningOpeningBalance;
       if (runningOpeningBalance > 0) {
         runningOpeningBalance = Math.max(0, runningOpeningBalance - inv.totalAmount);
@@ -248,9 +320,21 @@ export default function PaymentManagement({ onRefresh }) {
       return { ...inv, openingDeducted: openingDeductedValue };
     });
 
+    const filteredList = listWithRunning.filter((inv) => isWithinDateRange(inv.raw_date, startDate, endDate));
+    totalSaleAmount = filteredList.reduce((sum, inv) => sum + inv.totalAmount, 0);
+    totalPaidAmount = filteredList.reduce((sum, inv) => sum + inv.paidAmount, 0);
+
     const totalOutstanding = Math.max(0, totalSaleAmount - totalPaidAmount);
-    return { list, totalSaleAmount, totalPaidAmount, totalOutstanding };
-  }, [salesData, openingBalance, paymentsByInvoice]);
+    return { list: listWithRunning, filteredList, totalSaleAmount, totalPaidAmount, totalOutstanding };
+  }, [salesData, openingBalance, paymentsByInvoice, startDate, endDate]);
+
+  const salesCollectedAmount = Number(salesMetrics.totalPaidAmount || 0);
+
+  const remainingOpeningBalancePool = useMemo(() => {
+    return baseRemainingOpeningBalancePool + salesCollectedAmount;
+  }, [baseRemainingOpeningBalancePool, salesCollectedAmount]);
+
+  const afterCollectionAmount = remainingOpeningBalancePool;
 
   const uniqueShops = useMemo(() => {
     const shops = new Set();
@@ -273,20 +357,13 @@ export default function PaymentManagement({ onRefresh }) {
           String(b.notes || '').toLowerCase().includes(query) ||
           String(b.mode || '').toLowerCase().includes(query);
 
-        let matchesDate = true;
-        const rawDate = b.payment_date;
-        if (startDate && rawDate) {
-          if (new Date(rawDate).setHours(0, 0, 0, 0) < new Date(startDate).setHours(0, 0, 0, 0)) matchesDate = false;
-        }
-        if (endDate && rawDate) {
-          if (new Date(rawDate).setHours(0, 0, 0, 0) > new Date(endDate).setHours(23, 59, 59, 999)) matchesDate = false;
-        }
+        const matchesDate = isWithinDateRange(b.payment_date, startDate, endDate);
         return matchesSearch && matchesDate;
       });
     }
 
     if (activeTab === 'history' || activeTab === 'penalty') {
-      const targetList = activeTab === 'penalty' ? penaltyList : paymentHistoryList;
+      const targetList = activeTab === 'penalty' ? penaltyList : filteredPaymentHistory;
       return targetList.filter((p) => {
         const query = searchQuery.trim().toLowerCase();
         const matchesSearch =
@@ -295,23 +372,11 @@ export default function PaymentManagement({ onRefresh }) {
           String(p.notes || '').toLowerCase().includes(query) ||
           String(p.mode || '').toLowerCase().includes(query);
 
-        let matchesDate = true;
-        if (startDate && p.raw_date && p.raw_date !== 'N/A') {
-          const itemDate = new Date(p.raw_date).setHours(0, 0, 0, 0);
-          const start = new Date(startDate).setHours(0, 0, 0, 0);
-          if (itemDate < start) matchesDate = false;
-        }
-        if (endDate && p.raw_date && p.raw_date !== 'N/A') {
-          const itemDate = new Date(p.raw_date).setHours(0, 0, 0, 0);
-          const end = new Date(endDate).setHours(23, 59, 59, 999);
-          if (itemDate > end) matchesDate = false;
-        }
-
-        return matchesSearch && matchesDate;
+        return matchesSearch;
       });
     }
 
-    const currentList = activeTab === 'purchase' ? purchaseMetrics.list : salesMetrics.list;
+    const currentList = activeTab === 'purchase' ? purchaseMetrics.filteredList : salesMetrics.filteredList;
 
     return currentList.filter((inv) => {
       const query = searchQuery.trim().toLowerCase();
@@ -323,21 +388,9 @@ export default function PaymentManagement({ onRefresh }) {
 
       const matchesShop = selectedShop === 'All' || inv.shop_name === selectedShop;
 
-      let matchesDate = true;
-      if (startDate && inv.raw_date && inv.raw_date !== 'N/A') {
-        const itemDate = new Date(inv.raw_date).setHours(0, 0, 0, 0);
-        const start = new Date(startDate).setHours(0, 0, 0, 0);
-        if (itemDate < start) matchesDate = false;
-      }
-      if (endDate && inv.raw_date && inv.raw_date !== 'N/A') {
-        const itemDate = new Date(inv.raw_date).setHours(0, 0, 0, 0);
-        const end = new Date(endDate).setHours(23, 59, 59, 999);
-        if (itemDate > end) matchesDate = false;
-      }
-
-      return matchesSearch && matchesShop && matchesDate;
+      return matchesSearch && matchesShop;
     });
-  }, [activeTab, bulkHistoryData, purchaseMetrics.list, salesMetrics.list, paymentHistoryList, penaltyList, searchQuery, selectedShop, startDate, endDate]);
+  }, [activeTab, bulkHistoryData, purchaseMetrics.filteredList, salesMetrics.filteredList, filteredPaymentHistory, penaltyList, searchQuery, selectedShop, startDate, endDate]);
 
   const totalPages = Math.ceil(filteredInvoices.length / PAGE_SIZE) || 1;
   const paginatedInvoices = useMemo(() => {
@@ -364,7 +417,7 @@ export default function PaymentManagement({ onRefresh }) {
         ...inv,
         appliedAmount: toApply,
         newPending,
-        statusText: newPending === 0 ? 'Settled' : `Remaining: ₹${newPending}`
+        statusText: newPending === 0 ? 'Closed' : `Remaining: ₹${newPending}`
       };
     });
   }, [bulkAmount, activeTab, purchaseMetrics.list, salesMetrics.list, selectedBulkIds]);
@@ -416,6 +469,57 @@ export default function PaymentManagement({ onRefresh }) {
     }
   };
 
+  const handleOpenEditBulk = (bulkItem) => {
+    setEditingBulk(bulkItem);
+    setEditBulkAmount(String(bulkItem.bulk_amount ?? ''));
+    setEditBulkMode(bulkItem.mode || 'UPI');
+    const formattedDate = bulkItem.payment_date
+      ? new Date(bulkItem.payment_date).toISOString().split('T')[0]
+      : new Date().toISOString().split('T')[0];
+    setEditBulkDate(formattedDate);
+    setEditBulkNotes(bulkItem.notes || '');
+  };
+
+  const handleEditBulkSubmit = async (e) => {
+    e.preventDefault();
+    if (!editingBulk) return;
+
+    const parsedAmount = parseFloat(editBulkAmount);
+    if (isNaN(parsedAmount) || parsedAmount < 0) {
+      alert("Please enter a valid bulk amount.");
+      return;
+    }
+
+    setUpdatingBulk(true);
+    try {
+      await api.put(`/bulk-payments/${editingBulk.id}`, {
+        bulk_amount: parsedAmount,
+        mode: editBulkMode,
+        payment_date: editBulkDate,
+        notes: editBulkNotes
+      });
+
+      setEditingBulk(null);
+      fetchData();
+    } catch (err) {
+      console.error("Failed to update bulk payment:", err);
+      alert(err?.response?.data?.detail || "Failed to update bulk payment.");
+    } finally {
+      setUpdatingBulk(false);
+    }
+  };
+
+  const handleDeleteBulkPayment = async (bulkId) => {
+    if (!confirm("Are you sure you want to delete this bulk payment history record?")) return;
+    try {
+      await api.delete(`/bulk-payments/${bulkId}`);
+      fetchData();
+    } catch (err) {
+      console.error("Failed to delete bulk payment:", err);
+      alert(err?.response?.data?.detail || "Failed to delete bulk payment.");
+    }
+  };
+
   const handleDeletePayment = async (paymentId) => {
     if (!confirm("Are you sure you want to delete this payment record?")) return;
     try {
@@ -433,11 +537,12 @@ export default function PaymentManagement({ onRefresh }) {
 
     try {
       await api.delete(`/payments/${editingPayment.id}`);
+      const isPenalty = editMode === 'Penalty' || editingPayment.invoice_type === 'PENALTY';
       const payload = {
-        shop_id: editingPayment.shop_id || null,
-        invoice_id: editingPayment.invoice_id || null,
-        entry_id: editingPayment.entry_id || null,
-        invoice_type: editingPayment.invoice_type || 'SALE_INVOICE',
+        shop_id: isPenalty ? null : (editingPayment.shop_id || null),
+        invoice_id: isPenalty ? null : (editingPayment.invoice_id || null),
+        entry_id: isPenalty ? null : (editingPayment.entry_id || null),
+        invoice_type: isPenalty ? 'PENALTY' : (editingPayment.invoice_type || 'SALE_INVOICE'),
         amount: parseFloat(editAmount),
         mode: editMode,
         notes: editNotes
@@ -495,9 +600,13 @@ export default function PaymentManagement({ onRefresh }) {
 
           <div class="summary" style="margin-bottom: 15px;">
             <div class="summary-row"><span>Initial Opening Balance:</span><strong>₹${safeFormat(openingBalance)}</strong></div>
-            <div class="summary-row" style="color: #4b5563; border-top: 1px solid #e5e7eb;"><span>Total Purchase Deduction:</span><strong>₹${safeFormat(purchaseMetrics?.totalPurchaseWithGst)}</strong></div>
+            <div class="summary-row" style="color: #4b5563; border-top: 1px solid #e5e7eb;"><span>Total Purchase Deduction (With GST):</span><strong>₹${safeFormat(purchaseMetrics?.totalPurchaseWithGst)}</strong></div>
             <div class="summary-row" style="color: #b91c1c; border-top: 1px solid #e5e7eb;"><span>Total Penalty Deducted:</span><strong>₹${safeFormat(totalPenaltyAmount)}</strong></div>
+            <div class="summary-row" style="color: #047857; border-top: 1px solid #e5e7eb;"><span>Sales Collected Amount (Paid):</span><strong>₹${safeFormat(salesCollectedAmount)}</strong></div>
+            <div class="summary-row" style="color: #4338ca; border-top: 1px solid #e5e7eb;"><span>Purchase Bulk Paid (Separate):</span><strong>₹${safeFormat(purchaseBulkSummary.totalBulkPaid)}</strong></div>
+            <div class="summary-row" style="color: #047857; border-top: 1px solid #e5e7eb;"><span>Sales Bulk Paid (Separate):</span><strong>₹${safeFormat(salesBulkSummary.totalBulkPaid)}</strong></div>
             <div class="summary-row" style="color: #d97706; border-top: 2px solid #000; font-size: 13px; font-weight: bold; padding-top: 6px;"><span>Remaining Opening Balance Pool:</span><strong>₹${safeFormat(remainingOpeningBalancePool)}</strong></div>
+            <div class="summary-row" style="color: #0369a1; border-top: 1px solid #e5e7eb; font-size: 13px; font-weight: bold; padding-top: 6px;"><span>After the Collection Amount:</span><strong>₹${safeFormat(afterCollectionAmount)}</strong></div>
           </div>
 
           <table>
@@ -590,16 +699,78 @@ export default function PaymentManagement({ onRefresh }) {
         </div>
       </div>
 
+      {/* SEPARATE BULK PAYMENT SUMMARY CARDS (PURCHASE & SALES) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 mb-4 no-print">
+        <div className="bg-white p-4 rounded-xl border border-indigo-200 shadow-sm">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold text-indigo-700 uppercase">Purchase Bulk Payment Summary</p>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">
+              {purchaseBulkSummary.batchCount} Batches
+            </span>
+          </div>
+          <h2 className="text-xl sm:text-2xl font-bold text-indigo-700 mt-1">₹{safeFormat(purchaseBulkSummary.totalBulkPaid)}</h2>
+          <p className="text-xs text-slate-600 mt-1.5">
+            <span className="font-semibold text-emerald-700">Closed Invoices ({purchaseBulkSummary.closedInvoices.length}):</span>{' '}
+            {purchaseBulkSummary.closedInvoices.length > 0 ? purchaseBulkSummary.closedInvoices.join(', ') : 'None'}
+          </p>
+        </div>
+
+        <div className="bg-white p-4 rounded-xl border border-emerald-200 shadow-sm">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold text-emerald-700 uppercase">Sales Bulk Payment Summary</p>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold">
+              {salesBulkSummary.batchCount} Batches
+            </span>
+          </div>
+          <h2 className="text-xl sm:text-2xl font-bold text-emerald-700 mt-1">₹{safeFormat(salesBulkSummary.totalBulkPaid)}</h2>
+          <p className="text-xs text-slate-600 mt-1.5">
+            <span className="font-semibold text-emerald-700">Closed Invoices ({salesBulkSummary.closedInvoices.length}):</span>{' '}
+            {salesBulkSummary.closedInvoices.length > 0 ? salesBulkSummary.closedInvoices.join(', ') : 'None'}
+          </p>
+        </div>
+      </div>
+
+      {/* SALES COLLECTED AMOUNT & AFTER THE COLLECTION AMOUNT SUMMARY CARDS */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 mb-4 no-print">
+        <div className="bg-white p-4 rounded-xl border border-emerald-200 shadow-sm">
+          <p className="text-xs font-bold text-emerald-700 uppercase">
+            Sales Collected Amount (Total Paid)
+          </p>
+          <h2 className="text-xl sm:text-2xl font-bold text-emerald-700 mt-1">
+            +₹{safeFormat(salesCollectedAmount)}
+          </h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Collected across Sales Invoices ({salesMetrics.filteredList.length} invoices)
+          </p>
+        </div>
+
+        <div className="bg-white p-4 rounded-xl border border-sky-200 shadow-sm">
+          <p className="text-xs font-bold text-sky-700 uppercase">
+            After the Collection Amount
+          </p>
+          <h2 className="text-xl sm:text-2xl font-bold text-sky-700 mt-1">
+            ₹{safeFormat(afterCollectionAmount)}
+          </h2>
+          <p className="text-xs text-slate-500 mt-1">
+            Base Remaining (₹{safeFormat(baseRemainingOpeningBalancePool)}) + Sales Collected (₹{safeFormat(salesCollectedAmount)})
+          </p>
+        </div>
+      </div>
+
       <div className="no-print">
         {activeTab === 'purchase' ? (
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 sm:gap-4 mb-6">
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
+              <p className="text-xs font-semibold text-slate-500 uppercase">Initial Opening Balance</p>
+              <h2 className="text-xl sm:text-2xl font-bold text-slate-800 mt-1">₹{safeFormat(openingBalance)}</h2>
+            </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Total Purchase Invoice (With GST)</p>
               <h2 className="text-xl sm:text-2xl font-bold text-indigo-600 mt-1">₹{safeFormat(purchaseMetrics?.totalPurchaseWithGst)}</h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-semibold text-slate-500 uppercase">Total Penalty Deducted</p>
-              <h2 className="text-xl sm:text-2xl font-bold text-rose-600 mt-1">₹{safeFormat(totalPenaltyAmount)}</h2>
+              <p className="text-xs font-semibold text-slate-500 uppercase">Total Penalty Deducted (-)</p>
+              <h2 className="text-xl sm:text-2xl font-bold text-rose-600 mt-1">-₹{safeFormat(totalPenaltyAmount)}</h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Remaining Opening Balance Pool</p>
@@ -617,8 +788,8 @@ export default function PaymentManagement({ onRefresh }) {
               <h2 className="text-xl sm:text-2xl font-bold text-slate-700 mt-1">₹{safeFormat(openingBalance)}</h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-semibold text-slate-500 uppercase">Total Penalty Deducted</p>
-              <h2 className="text-xl sm:text-2xl font-bold text-rose-600 mt-1">₹{safeFormat(totalPenaltyAmount)}</h2>
+              <p className="text-xs font-semibold text-slate-500 uppercase">Total Penalty Deducted (-)</p>
+              <h2 className="text-xl sm:text-2xl font-bold text-rose-600 mt-1">-₹{safeFormat(totalPenaltyAmount)}</h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Remaining Opening Balance Pool</p>
@@ -632,8 +803,8 @@ export default function PaymentManagement({ onRefresh }) {
               <h2 className="text-xl sm:text-2xl font-bold text-slate-800 mt-1">{penaltyList.length} Records</h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-              <p className="text-xs font-semibold text-slate-500 uppercase">Total Penalty Amount Deducted</p>
-              <h2 className="text-xl sm:text-2xl font-bold text-rose-600 mt-1">₹{safeFormat(totalPenaltyAmount)}</h2>
+              <p className="text-xs font-semibold text-slate-500 uppercase">Total Penalty Amount Deducted (-)</p>
+              <h2 className="text-xl sm:text-2xl font-bold text-rose-600 mt-1">-₹{safeFormat(totalPenaltyAmount)}</h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Remaining Opening Balance Pool</p>
@@ -644,18 +815,18 @@ export default function PaymentManagement({ onRefresh }) {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4 mb-6">
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Total Bulk Batches Paid</p>
-              <h2 className="text-xl sm:text-2xl font-bold text-slate-800 mt-1">{bulkHistoryData.length} Batches</h2>
+              <h2 className="text-xl sm:text-2xl font-bold text-slate-800 mt-1">{filteredInvoices.length} Batches</h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Total Invoices Paid in Bulk</p>
               <h2 className="text-xl sm:text-2xl font-bold text-indigo-600 mt-1">
-                {bulkHistoryData.reduce((sum, b) => sum + Number(b.paid_count || 0), 0)} Invoices
+                {filteredInvoices.reduce((sum, b) => sum + Number(b.paid_count || 0), 0)} Invoices
               </h2>
             </div>
             <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
               <p className="text-xs font-semibold text-slate-500 uppercase">Total Invoices Closed</p>
               <h2 className="text-xl sm:text-2xl font-bold text-emerald-600 mt-1">
-                {bulkHistoryData.reduce((sum, b) => sum + Number(b.closed_count || 0), 0)} Closed
+                {filteredInvoices.reduce((sum, b) => sum + Number(b.closed_count || 0), 0)} Closed
               </h2>
             </div>
           </div>
@@ -664,20 +835,18 @@ export default function PaymentManagement({ onRefresh }) {
         {/* FILTERS & TABS */}
         <div className="bg-white p-3 sm:p-4 rounded-xl border border-slate-200 shadow-sm mb-6">
           <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3 mb-4">
-            {activeTab === 'bulk_history' && (
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder="Search by Invoice No, Mode, Notes..."
-                  value={searchQuery}
-                  onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
-                  className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-            )}
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Search by Invoice No, Shop Name, Mode, Notes..."
+                value={searchQuery}
+                onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
+                className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
 
-            <div className="flex items-center gap-2 overflow-x-auto pb-1 lg:pb-0">
+            <div className="flex flex-wrap items-center gap-2 overflow-x-auto pb-1 lg:pb-0">
               <span className="text-xs text-slate-500 font-medium whitespace-nowrap">From:</span>
               <input
                 type="date"
@@ -692,6 +861,20 @@ export default function PaymentManagement({ onRefresh }) {
                 onChange={(e) => { setEndDate(e.target.value); setCurrentPage(1); }}
                 className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
+              {(startDate || endDate || searchQuery) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStartDate('');
+                    setEndDate('');
+                    setSearchQuery('');
+                    setCurrentPage(1);
+                  }}
+                  className="px-2.5 py-2 text-xs font-semibold text-rose-600 bg-rose-50 hover:bg-rose-100 rounded-lg transition whitespace-nowrap"
+                >
+                  Clear Filter
+                </button>
+              )}
             </div>
           </div>
 
@@ -702,7 +885,7 @@ export default function PaymentManagement({ onRefresh }) {
                 activeTab === 'purchase' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-700'
               }`}
             >
-              Purchase Invoices / Cotton Box ({purchaseMetrics?.list?.length || 0})
+              Purchase Invoices / Cotton Box ({purchaseMetrics?.filteredList?.length || 0})
             </button>
             <button
               onClick={() => { setActiveTab('sales'); setCurrentPage(1); }}
@@ -710,7 +893,7 @@ export default function PaymentManagement({ onRefresh }) {
                 activeTab === 'sales' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-700'
               }`}
             >
-              Sales Invoices ({salesMetrics?.list?.length || 0})
+              Sales Invoices ({salesMetrics?.filteredList?.length || 0})
             </button>
             <button
               onClick={() => { setActiveTab('penalty'); setCurrentPage(1); }}
@@ -726,7 +909,7 @@ export default function PaymentManagement({ onRefresh }) {
                 activeTab === 'history' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-700'
               }`}
             >
-              Payment History & Bulk Records ({paymentHistoryList.length})
+              Payment History & Bulk Records ({filteredPaymentHistory.length})
             </button>
             <button
               onClick={() => { setActiveTab('bulk_history'); setCurrentPage(1); }}
@@ -744,15 +927,17 @@ export default function PaymentManagement({ onRefresh }) {
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden no-print">
         <div className="overflow-x-auto">
           {activeTab === 'bulk_history' ? (
-            <table className="w-full text-left border-collapse min-w-[950px]">
+            <table className="w-full text-left border-collapse min-w-[1050px]">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
                   <th className="py-3 px-4">Paid Date</th>
+                  <th className="py-3 px-4">Type</th>
                   <th className="py-3 px-4">Bulk Amount</th>
                   <th className="py-3 px-4 text-center">Invoices Paid</th>
                   <th className="py-3 px-4 text-center">Invoices Closed</th>
-                  <th className="py-3 px-4">Invoice Nos Paid</th>
+                  <th className="py-3 px-4">Invoice Nos Paid & Closed</th>
                   <th className="py-3 px-4">Mode & Notes</th>
+                  <th className="py-3 px-4 text-center">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -764,6 +949,15 @@ export default function PaymentManagement({ onRefresh }) {
                       <tr key={b.id} className="hover:bg-slate-50 transition">
                         <td className="py-3 px-4 text-slate-700 font-medium whitespace-nowrap">
                           {b.payment_date ? new Date(b.payment_date).toLocaleDateString() : '—'}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span className={`px-2 py-0.5 rounded text-xs font-bold ${
+                            String(b.tab_type || '').toUpperCase() === 'SALES'
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-indigo-100 text-indigo-700'
+                          }`}>
+                            {String(b.tab_type || 'PURCHASE').toUpperCase()}
+                          </span>
                         </td>
                         <td className="py-3 px-4 font-bold text-emerald-600 whitespace-nowrap">
                           ₹{safeFormat(b.bulk_amount)}
@@ -792,7 +986,7 @@ export default function PaymentManagement({ onRefresh }) {
                                       : 'bg-slate-100 text-slate-700'
                                   }`}
                                 >
-                                  {no}{isClosed ? ' ✓' : ''}
+                                  {no}{isClosed ? ' (Closed)' : ''}
                                 </span>
                               );
                             }) : <span className="text-slate-400 text-xs">—</span>}
@@ -802,12 +996,32 @@ export default function PaymentManagement({ onRefresh }) {
                           <span className="font-semibold text-slate-800 mr-1.5">{b.mode}</span>
                           {b.notes || '—'}
                         </td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap">
+                          <div className="flex items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditBulk(b)}
+                              title="Edit Bulk Payment"
+                              className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteBulkPayment(b.id)}
+                              title="Delete Bulk Payment"
+                              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </td>
                       </tr>
                     );
                   })
                 ) : (
                   <tr>
-                    <td colSpan="6" className="py-8 text-center text-slate-400 font-medium">
+                    <td colSpan="8" className="py-8 text-center text-slate-400 font-medium">
                       {loading ? 'Loading bulk payment history...' : 'No bulk payment history found yet.'}
                     </td>
                   </tr>
@@ -819,7 +1033,7 @@ export default function PaymentManagement({ onRefresh }) {
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600 uppercase tracking-wider">
                   <th className="py-3 px-4">Payment ID</th>
-                  <th className="py-3 px-4">Invoice / Entry No</th>
+                  <th className="py-3 px-4">Invoice / Entry / Penalty</th>
                   <th className="py-3 px-4">Date</th>
                   <th className="py-3 px-4">Mode</th>
                   <th className="py-3 px-4">Amount</th>
@@ -829,43 +1043,46 @@ export default function PaymentManagement({ onRefresh }) {
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 {paginatedInvoices.length > 0 ? (
-                  paginatedInvoices.map((p, idx) => (
-                    <tr key={p.id || idx} className="hover:bg-slate-50 transition">
-                      <td className="py-3 px-4 font-semibold text-slate-800">#{p.id}</td>
-                      <td className="py-3 px-4 font-mono text-xs font-bold text-indigo-600">{p.invoice_no}</td>
-                      <td className="py-3 px-4 text-slate-500 whitespace-nowrap">{p.display_date}</td>
-                      <td className="py-3 px-4">
-                        <span className={`px-2 py-0.5 rounded text-xs font-medium ${p.mode === 'Penalty' || p.invoice_type === 'PENALTY' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-700'}`}>
-                          {p.mode}
-                        </span>
-                      </td>
-                      <td className={`py-3 px-4 font-bold whitespace-nowrap ${p.mode === 'Penalty' || p.invoice_type === 'PENALTY' ? 'text-rose-600' : 'text-emerald-600'}`}>
-                        ₹{safeFormat(p.amount)}
-                      </td>
-                      <td className="py-3 px-4 text-slate-600">{p.notes}</td>
-                      <td className="py-3 px-4 text-center whitespace-nowrap">
-                        <div className="flex items-center justify-center gap-2">
-                          <button
-                            onClick={() => {
-                              setEditingPayment(p);
-                              setEditAmount(p.amount.toString());
-                              setEditMode(p.mode);
-                              setEditNotes(p.notes);
-                            }}
-                            className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
-                          >
-                            <Edit3 className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleDeletePayment(p.id)}
-                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg transition"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                  paginatedInvoices.map((p, idx) => {
+                    const isPenalty = p.mode === 'Penalty' || p.invoice_type === 'PENALTY';
+                    return (
+                      <tr key={p.id || idx} className="hover:bg-slate-50 transition">
+                        <td className="py-3 px-4 font-semibold text-slate-800">#{p.id}</td>
+                        <td className={`py-3 px-4 font-mono text-xs font-bold ${isPenalty ? 'text-rose-600' : 'text-indigo-600'}`}>{p.invoice_no}</td>
+                        <td className="py-3 px-4 text-slate-500 whitespace-nowrap">{p.display_date}</td>
+                        <td className="py-3 px-4">
+                          <span className={`px-2 py-0.5 rounded text-xs font-medium ${isPenalty ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-700'}`}>
+                            {p.mode}
+                          </span>
+                        </td>
+                        <td className={`py-3 px-4 font-bold whitespace-nowrap ${isPenalty ? 'text-rose-600' : 'text-emerald-600'}`}>
+                          {isPenalty ? `-₹${safeFormat(p.amount)}` : `₹${safeFormat(p.amount)}`}
+                        </td>
+                        <td className="py-3 px-4 text-slate-600">{p.notes}</td>
+                        <td className="py-3 px-4 text-center whitespace-nowrap">
+                          <div className="flex items-center justify-center gap-2">
+                            <button
+                              onClick={() => {
+                                setEditingPayment(p);
+                                setEditAmount(p.amount.toString());
+                                setEditMode(p.mode);
+                                setEditNotes(p.notes);
+                              }}
+                              className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                            </button>
+                            <button
+                              onClick={() => handleDeletePayment(p.id)}
+                              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg transition"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 ) : (
                   <tr>
                     <td colSpan="7" className="py-8 text-center text-slate-400 font-medium">
@@ -921,7 +1138,7 @@ export default function PaymentManagement({ onRefresh }) {
                       <td className="py-3 px-4 font-semibold text-rose-600 whitespace-nowrap">₹{safeFormat(inv.pendingAmount)}</td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         {inv.pendingAmount <= 0 ? (
-                          <span className="px-2.5 py-1 bg-emerald-100 text-emerald-700 font-medium rounded-full text-xs">Paid</span>
+                          <span className="px-2.5 py-1 bg-emerald-100 text-emerald-700 font-medium rounded-full text-xs">Closed / Paid</span>
                         ) : (
                           <span className="px-2.5 py-1 bg-amber-100 text-amber-700 font-medium rounded-full text-xs">Pending</span>
                         )}
@@ -994,7 +1211,7 @@ export default function PaymentManagement({ onRefresh }) {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">Penalty Deduction Amount (₹)</label>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Penalty Deduction Amount (₹) - Deducts from Opening Balance</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1091,6 +1308,86 @@ export default function PaymentManagement({ onRefresh }) {
         </div>
       )}
 
+      {/* EDIT BULK PAYMENT MODAL */}
+      {editingBulk && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden">
+            <div className="flex justify-between items-center px-6 py-4 border-b border-slate-200 bg-slate-50">
+              <h3 className="font-bold text-slate-800 text-lg">Edit Bulk Payment #{editingBulk.id}</h3>
+              <button onClick={() => setEditingBulk(null)} className="p-1 text-slate-400 hover:text-slate-600 rounded-lg">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleEditBulkSubmit} className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Bulk Amount (₹)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={editBulkAmount}
+                  onChange={(e) => setEditBulkAmount(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Payment Mode</label>
+                  <select
+                    value={editBulkMode}
+                    onChange={(e) => setEditBulkMode(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="UPI">UPI</option>
+                    <option value="Cash">Cash</option>
+                    <option value="Bank Transfer">Bank Transfer</option>
+                    <option value="Cheque">Cheque</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Payment Date</label>
+                  <input
+                    type="date"
+                    value={editBulkDate}
+                    onChange={(e) => setEditBulkDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">Notes / Remarks</label>
+                <input
+                  type="text"
+                  value={editBulkNotes}
+                  onChange={(e) => setEditBulkNotes(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div className="flex justify-end gap-3 pt-3 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setEditingBulk(null)}
+                  className="px-4 py-2 border border-slate-200 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-50 transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={updatingBulk}
+                  className="px-5 py-2 bg-indigo-600 text-white rounded-xl text-sm font-semibold hover:bg-indigo-700 transition shadow-sm disabled:opacity-50"
+                >
+                  {updatingBulk ? 'Updating...' : 'Update Bulk Payment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* EDIT PAYMENT MODAL */}
       {editingPayment && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
@@ -1179,12 +1476,16 @@ export default function PaymentManagement({ onRefresh }) {
             <div className="text-sm font-bold text-indigo-700">₹{safeFormat(purchaseMetrics?.totalPurchaseWithGst)}</div>
           </div>
           <div>
-            <span className="font-semibold text-slate-500 uppercase">Total Penalty Deducted:</span>
-            <div className="text-sm font-bold text-rose-600">₹{safeFormat(totalPenaltyAmount)}</div>
+            <span className="font-semibold text-slate-500 uppercase">Total Penalty Deducted (-):</span>
+            <div className="text-sm font-bold text-rose-600">-₹{safeFormat(totalPenaltyAmount)}</div>
           </div>
           <div>
             <span className="font-semibold text-slate-500 uppercase">Remaining Opening Balance Pool:</span>
             <div className="text-sm font-bold text-amber-600">₹{safeFormat(remainingOpeningBalancePool)}</div>
+          </div>
+          <div className="col-span-4 pt-2 border-t border-slate-200 flex justify-between items-center">
+            <span className="font-semibold text-sky-700 uppercase">After the Collection Amount:</span>
+            <span className="text-sm font-bold text-sky-700">₹{safeFormat(afterCollectionAmount)}</span>
           </div>
         </div>
 

@@ -167,6 +167,51 @@ def get_db():
         db.close()
 
 
+# --- HELPER TO COMPUTE PURE OPENING BALANCE WITHOUT BULK PAYMENTS ---
+def _compute_clean_opening_balance(db: Session):
+    setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
+    history_setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance_history").first()
+
+    raw_ob = float(setting.value) if setting and setting.value else 0.0
+    history = []
+    if history_setting and history_setting.value:
+        try:
+            history = json.loads(history_setting.value)
+        except Exception:
+            history = []
+
+    if not history:
+        return raw_ob, []
+
+    # Filter out any legacy auto-added payment/penalty entries so only genuine manual opening balance entries remain
+    clean_history = [
+        h for h in history
+        if str(h.get("mode", "")).lower() not in ["add_from_payment", "penalty_deduction"]
+        and "bulk payment" not in str(h.get("entered_by", "")).lower()
+    ]
+
+    # Reconstruct pure opening balance chronologically from clean manual entries
+    ordered = list(reversed(clean_history))
+    pure_ob = 0.0
+    for h in ordered:
+        amt = float(h.get("amount", 0.0))
+        mode = str(h.get("mode", "replace")).lower()
+        if mode == "add":
+            pure_ob += amt
+        else:
+            pure_ob = amt
+
+    # Sync cleaned values back if legacy payment additions were present
+    if len(clean_history) != len(history):
+        if setting:
+            setting.value = str(pure_ob)
+        if history_setting:
+            history_setting.value = json.dumps(clean_history)
+        db.commit()
+
+    return pure_ob, clean_history
+
+
 # --- PYDANTIC SCHEMAS ---
 class OpeningBalanceUpdate(BaseModel):
     opening_balance: float
@@ -264,6 +309,14 @@ class BulkPaymentBatchCreate(BaseModel):
     items: List[BulkPaymentItem] = []
 
 
+class BulkPaymentBatchUpdate(BaseModel):
+    bulk_amount: Optional[float] = None
+    penalty_amount: Optional[float] = None
+    mode: Optional[str] = None
+    payment_date: Optional[str] = None
+    notes: Optional[str] = None
+
+
 class ExpenseCreate(BaseModel):
     category: Optional[str] = "Auto Rent"
     amount: float = 0.0
@@ -276,10 +329,10 @@ class ExpenseCreate(BaseModel):
 @app.post("/api/settings/opening-balance")
 @app.post("/settings/opening-balance")
 def update_opening_balance(payload: OpeningBalanceUpdate, db: Session = Depends(get_db)):
+    current_val, history = _compute_clean_opening_balance(db)
     setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
     history_setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance_history").first()
 
-    current_val = float(setting.value) if setting and setting.value else 0.0
     input_val = float(payload.opening_balance)
 
     if payload.mode and payload.mode.lower() == "add":
@@ -292,13 +345,6 @@ def update_opening_balance(payload: OpeningBalanceUpdate, db: Session = Depends(
         db.add(setting)
     else:
         setting.value = str(new_total)
-
-    history = []
-    if history_setting and history_setting.value:
-        try:
-            history = json.loads(history_setting.value)
-        except Exception:
-            history = []
 
     new_log = {
         "id": int(datetime.datetime.utcnow().timestamp() * 1000),
@@ -326,16 +372,9 @@ def update_opening_balance(payload: OpeningBalanceUpdate, db: Session = Depends(
 @app.get("/api/settings/opening-balance")
 @app.get("/settings/opening-balance")
 def get_opening_balance(db: Session = Depends(get_db)):
-    setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
-    history_setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance_history").first()
-    history = []
-    if history_setting and history_setting.value:
-        try:
-            history = json.loads(history_setting.value)
-        except Exception:
-            history = []
+    pure_ob, history = _compute_clean_opening_balance(db)
     return {
-        "opening_balance": float(setting.value) if setting and setting.value else 0.0,
+        "opening_balance": pure_ob,
         "history": history
     }
 
@@ -421,8 +460,7 @@ def get_shop_districts(db: Session = Depends(get_db)):
 @app.get("/api/settings/opening-balance-breakdown")
 @app.get("/settings/opening-balance-breakdown")
 def get_opening_balance_deduction_breakdown(db: Session = Depends(get_db)):
-    setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
-    base_opening = float(setting.value) if setting and setting.value else 0.0
+    base_opening, _ = _compute_clean_opening_balance(db)
 
     entries = db.query(EntryModel).options(joinedload(EntryModel.shop)).order_by(EntryModel.entry_date.asc(), EntryModel.id.asc()).all()
 
@@ -455,10 +493,21 @@ def get_opening_balance_deduction_breakdown(db: Session = Depends(get_db)):
             "remaining_opening_pool": running_opening_pool
         })
 
+    # Sales Invoices (With GST) total - kept separate for the new summary card
+    sales_invoices = db.query(InvoiceModel).filter(
+        InvoiceModel.invoice_type.is_(None) | (~InvoiceModel.invoice_type.in_(["PURCHASE", "PURCHASE_ENTRY"]))
+    ).all()
+    total_sales_with_gst = sum([float(inv.total_amount or 0.0) for inv in sales_invoices])
+
+    # Remaining Opening Balance stays untouched; separate summary adds Sales Invoice (With GST)
+    after_sales_invoice_opening_balance = running_opening_pool + total_sales_with_gst
+
     return {
         "initial_opening_balance": base_opening,
         "total_deducted": total_deducted,
         "remaining_opening_balance": running_opening_pool,
+        "total_sales_with_gst": total_sales_with_gst,
+        "after_sales_invoice_opening_balance": after_sales_invoice_opening_balance,
         "breakdown": breakdown
     }
 
@@ -486,18 +535,19 @@ def create_shop(payload: ShopCreate, db: Session = Depends(get_db)):
 @app.delete("/api/settings/opening-balance-history/{log_id}")
 @app.delete("/settings/opening-balance-history/{log_id}")
 def delete_opening_balance_history(log_id: int, db: Session = Depends(get_db)):
+    _, history = _compute_clean_opening_balance(db)
     history_setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance_history").first()
     setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
 
-    history = []
-    if history_setting and history_setting.value:
-        try:
-            history = json.loads(history_setting.value)
-        except Exception:
-            history = []
-
     history = [h for h in history if h.get("id") != log_id]
-    recalculated_total = sum([float(h.get("amount", 0)) for h in history]) if history else 0.0
+    ordered = list(reversed(history))
+    recalculated_total = 0.0
+    for h in ordered:
+        amt = float(h.get("amount", 0.0))
+        if str(h.get("mode", "replace")).lower() == "add":
+            recalculated_total += amt
+        else:
+            recalculated_total = amt
 
     if not setting:
         setting = SettingModel(key="opening_balance", value=str(recalculated_total))
@@ -717,7 +767,7 @@ def delete_entry(entry_id: int, db: Session = Depends(get_db)):
 @app.get("/invoices")
 def get_invoices(db: Session = Depends(get_db)):
     invoices = db.query(InvoiceModel).order_by(InvoiceModel.invoice_date.desc()).all()
-    payments = db.query(PaymentModel).all()
+    payments = db.query(PaymentModel).filter(PaymentModel.invoice_type != "PENALTY").all()
     payment_map = {}
     for p in payments:
         if p.invoice_id:
@@ -943,7 +993,43 @@ def _save_bulk_history(db: Session, history: list):
 @app.get("/api/bulk-payments")
 @app.get("/bulk-payments")
 def get_bulk_payments(db: Session = Depends(get_db)):
-    return _load_bulk_history(db)
+    history = _load_bulk_history(db)
+    if history:
+        return history
+
+    # Backfill bulk payment receipts from legacy payment records if bulk_payment_history is empty
+    payments = db.query(PaymentModel).filter(PaymentModel.invoice_type != "PENALTY").order_by(PaymentModel.payment_date.desc(), PaymentModel.id.asc()).all()
+    grouped = {}
+    for p in payments:
+        notes_str = str(p.notes or "")
+        if "bulk" in notes_str.lower() or p.entry_id is not None:
+            dt_key = p.payment_date.date().isoformat() if p.payment_date else "unknown"
+            tab = "PURCHASE" if (p.entry_id is not None or "PURCHASE" in str(p.invoice_type or "").upper()) else "SALES"
+            key = f"{dt_key}_{tab}_{p.mode or 'UPI'}_{notes_str}"
+            if key not in grouped:
+                grouped[key] = {
+                    "id": p.id,
+                    "payment_date": p.payment_date.isoformat() if p.payment_date else datetime.datetime.utcnow().isoformat(),
+                    "tab_type": tab,
+                    "mode": p.mode or "UPI",
+                    "notes": notes_str or "Bulk payment receipt",
+                    "bulk_amount": 0.0,
+                    "penalty_amount": 0.0,
+                    "paid_count": 0,
+                    "closed_count": 0,
+                    "invoice_nos": [],
+                    "closed_invoice_nos": [],
+                    "items": []
+                }
+            inv_label = p.invoice.invoice_no if (p.invoice and p.invoice.invoice_no) else (f"#ENTRY-{p.entry_id}" if p.entry_id else f"#INV-{p.invoice_id}")
+            grouped[key]["bulk_amount"] += float(p.amount or 0.0)
+            grouped[key]["paid_count"] += 1
+            grouped[key]["invoice_nos"].append(inv_label)
+            if p.invoice and (p.invoice.status == "paid" or (p.invoice.amount_paid or 0.0) >= (p.invoice.total_amount or 0.0)):
+                grouped[key]["closed_count"] += 1
+                grouped[key]["closed_invoice_nos"].append(inv_label)
+
+    return list(grouped.values())
 
 
 @app.post("/api/bulk-payments")
@@ -1002,28 +1088,21 @@ def create_bulk_payment_batch(payload: BulkPaymentBatchCreate, db: Session = Dep
             "closed": is_closed
         })
 
-    if (payload.penalty_amount or 0.0) > 0:
+    # Penalty is recorded standalone (never locked into any specific invoice)
+    penalty_val = float(payload.penalty_amount or 0.0)
+    if penalty_val > 0:
         db.add(PaymentModel(
             shop_id=None,
             invoice_id=None,
             entry_id=None,
             invoice_type="PENALTY",
-            amount=float(payload.penalty_amount),
+            amount=penalty_val,
             mode="Penalty",
             payment_date=pay_dt,
-            notes=f"Penalty: {payload.notes}" if payload.notes else "Penalty Deducted"
+            notes=payload.notes or "Penalty"
         ))
 
-    total_added = sum(x["applied_amount"] for x in recorded_items) + float(payload.penalty_amount or 0.0)
-    if total_added > 0:
-        setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
-        current_ob = float(setting.value) if setting and setting.value else 0.0
-        new_ob = current_ob + total_added
-        if not setting:
-            db.add(SettingModel(key="opening_balance", value=str(new_ob)))
-        else:
-            setting.value = str(new_ob)
-
+    # Bulk payments are NEVER added to opening_balance; stored strictly in bulk_payment_history & payment receipts
     batch_record = {
         "id": int(datetime.datetime.utcnow().timestamp() * 1000),
         "payment_date": pay_dt.isoformat(),
@@ -1031,7 +1110,7 @@ def create_bulk_payment_batch(payload: BulkPaymentBatchCreate, db: Session = Dep
         "mode": payload.mode or "UPI",
         "notes": payload.notes or "Bulk payment settlement",
         "bulk_amount": float(payload.bulk_amount or 0.0),
-        "penalty_amount": float(payload.penalty_amount or 0.0),
+        "penalty_amount": penalty_val,
         "paid_count": len(paid_invoice_nos),
         "closed_count": len(closed_invoice_nos),
         "invoice_nos": paid_invoice_nos,
@@ -1047,11 +1126,97 @@ def create_bulk_payment_batch(payload: BulkPaymentBatchCreate, db: Session = Dep
     return {"message": "Bulk payment batch recorded", "batch": batch_record}
 
 
+@app.put("/api/bulk-payments/{batch_id}")
+@app.put("/bulk-payments/{batch_id}")
+def update_bulk_payment_batch(batch_id: int, payload: BulkPaymentBatchUpdate, db: Session = Depends(get_db)):
+    history = _load_bulk_history(db)
+    target_idx = next((idx for idx, b in enumerate(history) if b.get("id") == batch_id), None)
+    if target_idx is None:
+        raise HTTPException(status_code=404, detail="Bulk payment batch not found")
+
+    batch = history[target_idx]
+    if payload.bulk_amount is not None:
+        batch["bulk_amount"] = float(payload.bulk_amount)
+    if payload.penalty_amount is not None:
+        batch["penalty_amount"] = float(payload.penalty_amount)
+    if payload.mode is not None:
+        batch["mode"] = payload.mode
+    if payload.notes is not None:
+        batch["notes"] = payload.notes
+    if payload.payment_date is not None:
+        try:
+            parsed_dt = datetime.datetime.fromisoformat(payload.payment_date.replace("Z", "+00:00"))
+            batch["payment_date"] = parsed_dt.isoformat()
+        except Exception:
+            batch["payment_date"] = payload.payment_date
+
+    history[target_idx] = batch
+    _save_bulk_history(db, history)
+    db.commit()
+    return {"message": "Bulk payment batch updated", "batch": batch}
+
+
 @app.delete("/api/bulk-payments/{batch_id}")
 @app.delete("/bulk-payments/{batch_id}")
 def delete_bulk_payment_batch(batch_id: int, db: Session = Depends(get_db)):
     history = _load_bulk_history(db)
+    target_batch = next((b for b in history if b.get("id") == batch_id), None)
     updated = [b for b in history if b.get("id") != batch_id]
+
+    if target_batch:
+        batch_notes = target_batch.get("notes")
+        batch_mode = target_batch.get("mode")
+        batch_dt_str = target_batch.get("payment_date")
+        batch_items = target_batch.get("items") or []
+
+        matching_payments_query = db.query(PaymentModel).filter(PaymentModel.invoice_type != "PENALTY")
+        if batch_notes:
+            matching_payments_query = matching_payments_query.filter(PaymentModel.notes == batch_notes)
+        if batch_mode:
+            matching_payments_query = matching_payments_query.filter(PaymentModel.mode == batch_mode)
+        if batch_dt_str:
+            try:
+                dt_obj = datetime.datetime.fromisoformat(str(batch_dt_str).replace("Z", "+00:00"))
+                day_start = datetime.datetime(dt_obj.year, dt_obj.month, dt_obj.day)
+                day_end = day_start + datetime.timedelta(days=1)
+                matching_payments_query = matching_payments_query.filter(
+                    PaymentModel.payment_date >= day_start,
+                    PaymentModel.payment_date < day_end
+                )
+            except Exception:
+                pass
+
+        matching_payments = matching_payments_query.all()
+        for p in matching_payments:
+            if p.invoice_id:
+                inv = db.query(InvoiceModel).filter(InvoiceModel.id == p.invoice_id).first()
+                if inv:
+                    inv.amount_paid = max(0.0, float(inv.amount_paid or 0.0) - float(p.amount or 0.0))
+                    tot = float(inv.total_amount or 0.0)
+                    if inv.amount_paid >= tot and tot > 0:
+                        inv.status = "paid"
+                    elif inv.amount_paid > 0:
+                        inv.status = "partial"
+                    else:
+                        inv.status = "unpaid"
+            db.delete(p)
+
+        if not matching_payments and batch_items:
+            for it in batch_items:
+                inv_no = it.get("invoice_no")
+                applied_amt = float(it.get("applied_amount") or 0.0)
+                if inv_no and applied_amt > 0:
+                    inv = db.query(InvoiceModel).filter(InvoiceModel.invoice_no == inv_no).first()
+                    if inv:
+                        inv.amount_paid = max(0.0, float(inv.amount_paid or 0.0) - applied_amt)
+                        tot = float(inv.total_amount or 0.0)
+                        if inv.amount_paid >= tot and tot > 0:
+                            inv.status = "paid"
+                        elif inv.amount_paid > 0:
+                            inv.status = "partial"
+                        else:
+                            inv.status = "unpaid"
+
     _save_bulk_history(db, updated)
     db.commit()
     return {"message": "Bulk payment history entry removed"}
@@ -1064,7 +1229,9 @@ def get_payments(db: Session = Depends(get_db)):
     result = []
     for p in payments:
         inv_no = "—"
-        if p.invoice and p.invoice.invoice_no:
+        if (p.mode == "Penalty") or ((p.invoice_type or "").upper() == "PENALTY"):
+            inv_no = "Penalty"
+        elif p.invoice and p.invoice.invoice_no:
             inv_no = p.invoice.invoice_no
         elif p.entry_id:
             inv_no = f"#ENTRY-{p.entry_id}"
@@ -1093,62 +1260,35 @@ def create_payment(payload: PaymentCreate, db: Session = Depends(get_db)):
         except Exception:
             pass
 
+    is_penalty = (payload.mode == "Penalty") or ((payload.invoice_type or "").upper() == "PENALTY")
+
     new_payment = PaymentModel(
-        shop_id=payload.shop_id,
-        invoice_id=payload.invoice_id,
-        entry_id=payload.entry_id,
-        invoice_type=payload.invoice_type or "SALE_INVOICE",
-        amount=payload.amount,
-        mode=payload.mode or "UPI",
+        shop_id=None if is_penalty else payload.shop_id,
+        invoice_id=None if is_penalty else payload.invoice_id,
+        entry_id=None if is_penalty else payload.entry_id,
+        invoice_type="PENALTY" if is_penalty else (payload.invoice_type or "SALE_INVOICE"),
+        amount=float(payload.amount),
+        mode="Penalty" if is_penalty else (payload.mode or "UPI"),
         payment_date=pay_dt,
-        notes=payload.notes
+        notes=payload.notes or ("Penalty" if is_penalty else None)
     )
     db.add(new_payment)
 
-    if payload.invoice_id:
+    if not is_penalty and payload.invoice_id:
         inv = db.query(InvoiceModel).filter(InvoiceModel.id == payload.invoice_id).first()
         if inv:
-            inv.amount_paid = (inv.amount_paid or 0.0) + payload.amount
+            inv.amount_paid = (inv.amount_paid or 0.0) + float(payload.amount)
             if inv.amount_paid >= (inv.total_amount or 0.0):
                 inv.status = "paid"
             elif inv.amount_paid > 0:
                 inv.status = "partial"
 
-    setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
-    current_ob = float(setting.value) if setting and setting.value else 0.0
-    new_ob = current_ob + float(payload.amount)
-
-    if not setting:
-        setting = SettingModel(key="opening_balance", value=str(new_ob))
-        db.add(setting)
-    else:
-        setting.value = str(new_ob)
-
-    history_setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance_history").first()
-    history = []
-    if history_setting and history_setting.value:
-        try:
-            history = json.loads(history_setting.value)
-        except Exception:
-            history = []
-
-    history.insert(0, {
-        "id": int(datetime.datetime.utcnow().timestamp() * 1000),
-        "amount": float(payload.amount),
-        "mode": "add_from_payment",
-        "total_after": new_ob,
-        "entry_date": pay_dt.isoformat(),
-        "entered_by": "System (Bulk Payment Addition)"
-    })
-
-    if not history_setting:
-        db.add(SettingModel(key="opening_balance_history", value=json.dumps(history)))
-    else:
-        history_setting.value = json.dumps(history)
-
     db.commit()
     db.refresh(new_payment)
-    return {"message": "Payment recorded and added to opening balance successfully", "id": new_payment.id}
+    return {
+        "message": "Penalty recorded successfully" if is_penalty else "Payment recorded successfully",
+        "id": new_payment.id
+    }
 
 @app.delete("/api/payments/{payment_id}")
 @app.delete("/payments/{payment_id}")
@@ -1157,7 +1297,8 @@ def delete_payment(payment_id: int, db: Session = Depends(get_db)):
     if not payment:
         raise HTTPException(status_code=404, detail="Payment not found")
 
-    if payment.invoice_id:
+    is_penalty = (payment.mode == "Penalty") or ((payment.invoice_type or "").upper() == "PENALTY")
+    if not is_penalty and payment.invoice_id:
         inv = db.query(InvoiceModel).filter(InvoiceModel.id == payment.invoice_id).first()
         if inv:
             inv.amount_paid = max(0.0, (inv.amount_paid or 0.0) - (payment.amount or 0.0))
@@ -1182,11 +1323,10 @@ def get_collections(db: Session = Depends(get_db)):
     shops = db.query(ShopModel).all()
     invoices = db.query(InvoiceModel).all()
     entries = db.query(EntryModel).all()
-    payments = db.query(PaymentModel).all()
+    payments = db.query(PaymentModel).filter(PaymentModel.invoice_type != "PENALTY").all()
     expenses = db.query(ExpenseModel).all()
 
-    opening_balance_setting = db.query(SettingModel).filter(SettingModel.key == "opening_balance").first()
-    global_opening_balance = float(opening_balance_setting.value) if opening_balance_setting and opening_balance_setting.value else 0.0
+    global_opening_balance, _ = _compute_clean_opening_balance(db)
 
     invoice_paid_map = {}
     for p in payments:
@@ -1721,10 +1861,11 @@ def get_companies_list(db: Session = Depends(get_db)):
 def get_all_settings(db: Session = Depends(get_db)):
     settings = db.query(SettingModel).all()
     settings_map = {s.key: s.value for s in settings}
+    clean_ob, _ = _compute_clean_opening_balance(db)
     return {
         "cgst_percent": float(settings_map.get("cgst_percent", 2.5)),
         "sgst_percent": float(settings_map.get("sgst_percent", 2.5)),
-        "opening_balance": float(settings_map.get("opening_balance", 0.0))
+        "opening_balance": clean_ob
     }
 
 
