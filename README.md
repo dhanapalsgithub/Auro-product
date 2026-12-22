@@ -4,7 +4,7 @@ cd frontend
 npm start
 
 cd backend
-python server.py
+    python server.py
 
 bacend deploy - render
 

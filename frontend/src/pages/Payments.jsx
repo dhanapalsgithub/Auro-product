@@ -214,10 +214,10 @@ export default function PaymentManagement({ onRefresh }) {
       const brandyQty = Number(inv.brandy_qty || 0);
       const beerQty = Number(inv.beer_qty || 0);
 
-      const totalAmount = Number(inv.total_amount || inv.grand_total || inv.amount || 0);
-      const paidFromPayments = paymentsByEntry[inv.id] || 0;
-      const paidAmount = Number(inv.amount_paid || paidFromPayments);
-      const pendingAmount = Math.max(0, totalAmount - paidAmount);
+    const totalAmount = Number(inv.total_amount || inv.grand_total || inv.amount || 0);
+    const paidFromPayments = paymentsByInvoice[inv.id] || 0;
+    const paidAmount = paidFromPayments > 0 ? paidFromPayments : Number(inv.amount_paid || 0);
+    const pendingAmount = Math.max(0, totalAmount - paidAmount);
 
       return {
         ...inv,

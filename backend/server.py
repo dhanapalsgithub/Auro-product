@@ -1125,7 +1125,6 @@ def create_bulk_payment_batch(payload: BulkPaymentBatchCreate, db: Session = Dep
     db.commit()
     return {"message": "Bulk payment batch recorded", "batch": batch_record}
 
-
 @app.put("/api/bulk-payments/{batch_id}")
 @app.put("/bulk-payments/{batch_id}")
 def update_bulk_payment_batch(batch_id: int, payload: BulkPaymentBatchUpdate, db: Session = Depends(get_db)):
@@ -1135,8 +1134,96 @@ def update_bulk_payment_batch(batch_id: int, payload: BulkPaymentBatchUpdate, db
         raise HTTPException(status_code=404, detail="Bulk payment batch not found")
 
     batch = history[target_idx]
+    old_bulk_amount = float(batch.get("bulk_amount") or 0.0)
+    new_bulk_amount = float(payload.bulk_amount) if payload.bulk_amount is not None else old_bulk_amount
+
+    # 1. பழைய தொகைக்கும் புதிய தொகைக்கும் உள்ள வித்தியாசத்தை Invoice & Payment table-ல் அப்டேட் செய்தல்
+    if payload.bulk_amount is not None and new_bulk_amount != old_bulk_amount:
+        batch_notes = batch.get("notes")
+        batch_mode = batch.get("mode")
+        batch_dt_str = batch.get("payment_date")
+
+        # இந்த Batch-க்கு உரிய PaymentModel ரெக்கார்டுகளைக் கண்டறிதல்
+        matching_query = db.query(PaymentModel).filter(PaymentModel.invoice_type != "PENALTY")
+        if batch_notes:
+            matching_query = matching_query.filter(PaymentModel.notes == batch_notes)
+        if batch_mode:
+            matching_query = matching_query.filter(PaymentModel.mode == batch_mode)
+        if batch_dt_str:
+            try:
+                dt_obj = datetime.datetime.fromisoformat(str(batch_dt_str).replace("Z", "+00:00"))
+                day_start = datetime.datetime(dt_obj.year, dt_obj.month, dt_obj.day)
+                day_end = day_start + datetime.timedelta(days=1)
+                matching_query = matching_query.filter(
+                    PaymentModel.payment_date >= day_start,
+                    PaymentModel.payment_date < day_end
+                )
+            except Exception:
+                pass
+
+        matching_payments = matching_query.order_by(PaymentModel.id.asc()).all()
+
+        if matching_payments:
+            # புதிய Bulk Amount-ஐ இன்வாய்ஸ்களுக்கு ஏற்ப மீண்டும் பிரித்துக் கொடுத்தல்
+            remaining = new_bulk_amount
+            updated_items = []
+            paid_nos = []
+            closed_nos = []
+
+            for p in matching_payments:
+                inv = db.query(InvoiceModel).filter(InvoiceModel.id == p.invoice_id).first() if p.invoice_id else None
+                old_p_amt = float(p.amount or 0.0)
+
+                if inv:
+                    # பழைய payment-ஐ முதலில் கழித்துவிட்டு புதிய amount-ஐக் கணக்கிடுதல்
+                    base_paid = max(0.0, float(inv.amount_paid or 0.0) - old_p_amt)
+                    tot_inv = float(inv.total_amount or 0.0)
+                    max_payable = max(0.0, tot_inv - base_paid)
+                    new_p_amt = min(remaining, max_payable)
+                    remaining = max(0.0, remaining - new_p_amt)
+
+                    p.amount = new_p_amt
+                    if payload.mode is not None:
+                        p.mode = payload.mode
+                    if payload.notes is not None:
+                        p.notes = payload.notes
+
+                    inv.amount_paid = base_paid + new_p_amt
+                    if inv.amount_paid >= tot_inv and tot_inv > 0:
+                        inv.status = "paid"
+                        is_closed = True
+                    elif inv.amount_paid > 0:
+                        inv.status = "partial"
+                        is_closed = False
+                    else:
+                        inv.status = "unpaid"
+                        is_closed = False
+
+                    inv_label = inv.invoice_no or f"#INV-{inv.id}"
+                    if new_p_amt > 0:
+                        paid_nos.append(inv_label)
+                        if is_closed:
+                            closed_nos.append(inv_label)
+                    updated_items.append({
+                        "invoice_no": inv_label,
+                        "shop_name": inv.party_name or inv.customer_name or "—",
+                        "applied_amount": new_p_amt,
+                        "new_pending": max(0.0, tot_inv - inv.amount_paid),
+                        "closed": is_closed
+                    })
+                else:
+                    new_p_amt = min(remaining, old_p_amt)
+                    remaining = max(0.0, remaining - new_p_amt)
+                    p.amount = new_p_amt
+
+            batch["items"] = updated_items
+            batch["invoice_nos"] = paid_nos
+            batch["closed_invoice_nos"] = closed_nos
+            batch["paid_count"] = len(paid_nos)
+            batch["closed_count"] = len(closed_nos)
+
     if payload.bulk_amount is not None:
-        batch["bulk_amount"] = float(payload.bulk_amount)
+        batch["bulk_amount"] = new_bulk_amount
     if payload.penalty_amount is not None:
         batch["penalty_amount"] = float(payload.penalty_amount)
     if payload.mode is not None:
@@ -1153,7 +1240,98 @@ def update_bulk_payment_batch(batch_id: int, payload: BulkPaymentBatchUpdate, db
     history[target_idx] = batch
     _save_bulk_history(db, history)
     db.commit()
-    return {"message": "Bulk payment batch updated", "batch": batch}
+    return {"message": "Bulk payment batch updated and invoice balances synced", "batch": batch}
+@app.post("/api/payments/reconcile-sales")
+@app.post("/payments/reconcile-sales")
+def reconcile_sales_payments(db: Session = Depends(get_db)):
+    invoices = db.query(InvoiceModel).all()
+    adjusted_payments = 0
+
+    for inv in invoices:
+        inv_total = float(inv.total_amount or 0.0)
+        valid_payments = db.query(PaymentModel).filter(
+            PaymentModel.invoice_id == inv.id,
+            PaymentModel.invoice_type != "PENALTY"
+        ).order_by(PaymentModel.id.asc()).all()
+
+        running_paid = 0.0
+        for p in valid_payments:
+            p_amt = float(p.amount or 0.0)
+            if p_amt <= 0:
+                continue
+
+            if inv_total > 0 and (running_paid + p_amt) > inv_total:
+                allowed = max(0.0, inv_total - running_paid)
+                if allowed <= 0:
+                    db.delete(p)
+                    adjusted_payments += 1
+                else:
+                    p.amount = allowed
+                    running_paid += allowed
+                    adjusted_payments += 1
+            else:
+                running_paid += p_amt
+
+        inv.amount_paid = running_paid
+        if running_paid >= inv_total and inv_total > 0:
+            inv.status = "paid"
+        elif running_paid > 0:
+            inv.status = "partial"
+        else:
+            inv.status = "unpaid"
+
+    db.commit()
+    return {
+        "message": "Sales payments reconciled against invoice totals",
+        "adjusted_or_removed_payments": adjusted_payments
+    }
+@app.post("/api/payments/fix-sales-diff")
+@app.post("/payments/fix-sales-diff")
+def fix_sales_diff(diff_amount: float = 10000.0, db: Session = Depends(get_db)):
+    if diff_amount <= 0:
+        raise HTTPException(status_code=400, detail="diff_amount must be greater than 0")
+
+    rem_to_reduce = float(diff_amount)
+    # சமீபத்திய Sales payment ரெக்கார்டுகளிலிருந்து அந்த வித்தியாசத்தைக் கழித்தல்
+    recent_payments = db.query(PaymentModel).filter(
+        PaymentModel.invoice_type != "PENALTY",
+        PaymentModel.invoice_id.isnot(None)
+    ).order_by(PaymentModel.id.desc()).all()
+
+    for p in recent_payments:
+        if rem_to_reduce <= 0:
+            break
+        p_amt = float(p.amount or 0.0)
+        if p_amt <= 0:
+            continue
+
+        reduce_by = min(p_amt, rem_to_reduce)
+        new_p_amt = p_amt - reduce_by
+        rem_to_reduce -= reduce_by
+
+        if new_p_amt <= 0:
+            db.delete(p)
+        else:
+            p.amount = new_p_amt
+
+        if p.invoice_id:
+            inv = db.query(InvoiceModel).filter(InvoiceModel.id == p.invoice_id).first()
+            if inv:
+                inv.amount_paid = max(0.0, float(inv.amount_paid or 0.0) - reduce_by)
+                tot = float(inv.total_amount or 0.0)
+                if inv.amount_paid >= tot and tot > 0:
+                    inv.status = "paid"
+                elif inv.amount_paid > 0:
+                    inv.status = "partial"
+                else:
+                    inv.status = "unpaid"
+
+    db.commit()
+    return {
+        "message": "Adjusted sales payment amount",
+        "reduced_amount": float(diff_amount) - rem_to_reduce,
+        "unapplied_remainder": rem_to_reduce
+    }
 
 
 @app.delete("/api/bulk-payments/{batch_id}")
